@@ -1,0 +1,16 @@
+nedo-strix
+Copyright 2026 Splatterface Games / Jetha
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This project implements the Neural Deformable Optimizer (NeDO) algorithm and
+embeds converted pretrained weights (`crates/nedo-core/assets/nedo_2026_12_05_*.bin`)
+from `zhojyu/nedo` (`checkpoints/2026-12-05.pt`):
+
+  Neural Deformable Optimizer
+  Jingyu Zhou, Chenyang Zhou, Junjie Cao, Miles Macklin, Anka He Chen (2026)
+  https://zhoujingyu.com/nedo/
+  https://github.com/zhojyu/nedo (Apache License, Version 2.0)
+
+Divide and Truncate (DAT) separating-plane truncation follows:
+  Anka He Chen, Jerry Hsu, Youssef Ayman, Miles Macklin (SIGGRAPH 2026)

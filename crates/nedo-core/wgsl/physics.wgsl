@@ -1,0 +1,439 @@
+// Copyright 2026 Splatterface Games / Jetha.
+// SPDX-License-Identifier: Apache-2.0
+// Standalone GPU deformable physics kernels for nedo-core:
+// - Orthotropic C2D plane-stress membrane + Choi-Ko post-buckling + Rayleigh damping
+// - Discrete dihedral hinge bending + damping
+// - Volumetric Stable Neo-Hookean tetrahedra (Smith et al. 2018)
+// - Springs, barycentric seams with activation ramps, compliant attachments, pressure
+// - Ground-plane contact + regularized Coulomb friction
+// - Step lifecycle: begin_step, predict, propose_step, accept_step, finish_velocity, stats
+
+struct PhysConfig {
+    n_verts: u32,
+    n_tris: u32,
+    n_hinges: u32,
+    n_tets: u32,
+    n_springs: u32,
+    n_seams: u32,
+    n_attach: u32,
+    has_ground: u32,
+    h: f32,
+    inv_h: f32,
+    vel_damp: f32,
+    time_s: f32,
+    gravity_x: f32,
+    gravity_y: f32,
+    gravity_z: f32,
+    ground_y: f32,
+    ground_k: f32,
+    ground_mu: f32,
+    friction_eps: f32,
+    max_log_scale: f32,
+    initial_log_scale: f32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+    off_vt_off: u32,
+    off_vt_items: u32,
+    off_vh_off: u32,
+    off_vh_items: u32,
+    off_vtet_off: u32,
+    off_vtet_items: u32,
+    off_vc_off: u32,
+    off_vc_items: u32,
+}
+
+struct TriData {
+    idx: vec4<u32>,      // (i0, i1, i2, mat_id)
+    dm_inv: vec4<f32>,   // row-major 2x2 rest inverse (m00, m01, m10, m11)
+    c2d: vec4<f32>,      // (c11, c22, c12, c66) N/m
+    params: vec4<f32>,   // (area, kappa, buck_warp, buck_weft)
+}
+
+struct HingeData {
+    idx: vec4<u32>,      // (o0, o1, p, q)
+    params: vec4<f32>,   // (theta0, len0, kb, kappa_b)
+}
+
+struct TetData {
+    idx: vec4<u32>,      // (i0, i1, i2, i3)
+    dm0: vec4<f32>,      // col 0 of Dm^-1 + volume in .w
+    dm1: vec4<f32>,      // col 1 of Dm^-1 + lambda in .w
+    dm2: vec4<f32>,      // col 2 of Dm^-1 + mu in .w
+}
+
+struct ConstraintRecord {
+    a: vec4<f32>,
+    b: vec4<f32>,
+    c: vec4<f32>,
+    d: vec4<f32>,
+}
+
+const META_LOG_SCALE: u32 = 192u;
+const NEDO_MIN_LOG_SCALE: f32 = -20.0;
+
+// Buffer bindings (8 storage buffers max):
+//   0: pcfg (uniform)
+//   1: pos (rw, vec4: xyz = pos, w = inv_mass; 0 = pinned)
+//   2: state_buf (rw, 4*N vec4: [0*N]=xt, [1*N]=xref, [2*N]=vel, [3*N]=y_pred)
+//   3: dx_buf (rw, 2*N vec4: [0*N]=dx from xref, [1*N]=contact_grad_accum)
+//   4: vecs (rw, 6*N vec4: [0*N]=grad_in, [1*N]=raw, [2*N]=last_grad, [3*N]=last_upd, [4*N]=dir, [5*N]=x_before)
+//   5: elem_tris (r)
+//   6: elem_hinges (r)
+//   7: elem_tets (r)
+//   8: topo_csr (r)
+// Note: split into two clean bind groups so EVERY kernel binds <= 8 storage buffers!
+
+@group(0) @binding(0) var<uniform> pcfg: PhysConfig;
+@group(0) @binding(1) var<storage, read_write> pos: array<vec4<f32>>;
+// state_buf layout (5 * N vec4): [0]=xt, [1]=xref, [2]=vel, [3]=y_pred, [4]=dx
+@group(0) @binding(2) var<storage, read_write> state_buf: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> vecs: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> tris: array<TriData>;
+@group(0) @binding(5) var<storage, read> hinges: array<HingeData>;
+@group(0) @binding(6) var<storage, read> tets: array<TetData>;
+@group(0) @binding(7) var<storage, read> topo: array<u32>;
+@group(0) @binding(8) var<storage, read_write> meta_stats: array<f32>;
+
+fn lin_id(gid: vec3<u32>, nwg: vec3<u32>) -> u32 {
+    return gid.x + gid.y * nwg.x * 64u;
+}
+
+@compute @workgroup_size(64)
+fn begin_step(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let i = lin_id(gid, nwg);
+    let n = pcfg.n_verts;
+    if (i >= n) { return; }
+    let x = pos[i];
+    state_buf[i] = x;            // xt
+    state_buf[n + i] = x;        // xref
+    state_buf[4u * n + i] = vec4<f32>(0.0); // dx
+    vecs[2u * n + i] = vec4<f32>(0.0);      // reset last_grad per time step
+    vecs[3u * n + i] = vec4<f32>(0.0);      // reset last_upd per time step
+    if (i == 0u) {
+        let ls0 = pcfg.initial_log_scale;
+        meta_stats[META_LOG_SCALE] = ls0;
+        meta_stats[META_LOG_SCALE + 1u] = ls0;
+        meta_stats[META_LOG_SCALE + 2u] = ls0;
+    }
+}
+
+@compute @workgroup_size(64)
+fn predict(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let i = lin_id(gid, nwg);
+    let n = pcfg.n_verts;
+    if (i >= n) { return; }
+    let x0 = state_buf[i];
+    if (x0.w <= 0.0) {
+        state_buf[3u * n + i] = vec4<f32>(x0.xyz, 0.0);
+        state_buf[4u * n + i] = vec4<f32>(0.0);
+        return;
+    }
+    let v = state_buf[2u * n + i].xyz * pcfg.vel_damp;
+    let g = vec3<f32>(pcfg.gravity_x, pcfg.gravity_y, pcfg.gravity_z);
+    let y = x0.xyz + pcfg.h * v + (pcfg.h * pcfg.h) * g;
+    let xr = state_buf[n + i].xyz;
+    let dx = y - xr;
+    state_buf[3u * n + i] = vec4<f32>(y, 0.0);
+    state_buf[4u * n + i] = vec4<f32>(dx, 0.0);
+    pos[i] = vec4<f32>(xr + dx, x0.w);
+}
+
+@compute @workgroup_size(64)
+fn reset_reference(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let i = lin_id(gid, nwg);
+    let n = pcfg.n_verts;
+    if (i >= n) { return; }
+    state_buf[n + i] = pos[i];
+    state_buf[4u * n + i] = vec4<f32>(0.0);
+}
+
+// Orthotropic C2D Green-Lagrange plane-stress membrane gradient + Choi-Ko post-buckling + Rayleigh damping.
+fn membrane_grad(t: TriData, corner: u32) -> vec3<f32> {
+    let x0 = pos[t.idx.x].xyz;
+    let x1 = pos[t.idx.y].xyz;
+    let x2 = pos[t.idx.z].xyz;
+    let e1 = x1 - x0;
+    let e2 = x2 - x0;
+    let dm = t.dm_inv; // (m00, m01, m10, m11)
+    let f0 = e1 * dm.x + e2 * dm.z;
+    let f1 = e1 * dm.y + e2 * dm.w;
+
+    // Green-Lagrange strain E = 0.5 * (F^T F - I)
+    let e00 = 0.5 * (dot(f0, f0) - 1.0);
+    let e11 = 0.5 * (dot(f1, f1) - 1.0);
+    let e01 = 0.5 * dot(f0, f1);
+
+    // Choi-Ko post-buckling compressive modulus scaling
+    let bw = select(1.0, t.params.z, e00 < 0.0);
+    let bv = select(1.0, t.params.w, e11 < 0.0);
+    let b12 = sqrt(bw * bv);
+    let c11 = t.c2d.x * bw;
+    let c22 = t.c2d.y * bv;
+    let c12 = t.c2d.z * b12;
+    let c66 = t.c2d.w;
+
+    // Second Piola-Kirchhoff stress S
+    let s00 = c11 * e00 + c12 * e11;
+    let s11 = c12 * e00 + c22 * e11;
+    let s01 = 2.0 * c66 * e01;
+
+    // First Piola-Kirchhoff stress P = F * S
+    var p0 = f0 * s00 + f1 * s01;
+    var p1 = f0 * s01 + f1 * s11;
+
+    // Rayleigh membrane damping: S_d = kappa * (F^T dF/dt + dF^T/dt F) / 2
+    let kappa = t.params.y;
+    if (kappa > 0.0) {
+        let xt0 = state_buf[t.idx.x].xyz;
+        let xt1 = state_buf[t.idx.y].xyz;
+        let xt2 = state_buf[t.idx.z].xyz;
+        let de1 = (x1 - xt1) - (x0 - xt0);
+        let de2 = (x2 - xt2) - (x0 - xt0);
+        let df0 = (de1 * dm.x + de2 * dm.z) * pcfg.inv_h;
+        let df1 = (de1 * dm.y + de2 * dm.w) * pcfg.inv_h;
+        let ed00 = dot(f0, df0);
+        let ed11 = dot(f1, df1);
+        let ed01 = 0.5 * (dot(f0, df1) + dot(f1, df0));
+        p0 = p0 + kappa * (f0 * ed00 + f1 * ed01);
+        p1 = p1 + kappa * (f0 * ed01 + f1 * ed11);
+    }
+
+    let area = t.params.x;
+    if (corner == 1u) {
+        return area * (p0 * dm.x + p1 * dm.y);
+    } else if (corner == 2u) {
+        return area * (p0 * dm.z + p1 * dm.w);
+    }
+    return -area * (p0 * (dm.x + dm.z) + p1 * (dm.y + dm.w));
+}
+
+// Discrete dihedral hinge bending gradient (Bridson / Tamstorf-Grinspun).
+fn hinge_grad(hg: HingeData, slot: u32) -> vec3<f32> {
+    let kb = hg.params.z;
+    if (kb <= 0.0) { return vec3<f32>(0.0); }
+    let xo0 = pos[hg.idx.x].xyz;
+    let xo1 = pos[hg.idx.y].xyz;
+    let xp = pos[hg.idx.z].xyz;
+    let xq = pos[hg.idx.w].xyz;
+
+    let e = xq - xp;
+    let elen = length(e);
+    if (elen < 1.0e-7) { return vec3<f32>(0.0); }
+    let n1 = cross(xp - xo0, xq - xo0);
+    let n2 = cross(xq - xo1, xp - xo1);
+    let l1_sq = dot(n1, n1);
+    let l2_sq = dot(n2, n2);
+    if (l1_sq < 1.0e-14 || l2_sq < 1.0e-14) { return vec3<f32>(0.0); }
+    let l1 = sqrt(l1_sq);
+    let l2 = sqrt(l2_sq);
+    let u1 = n1 / l1;
+    let u2 = n2 / l2;
+    let cos_t = clamp(dot(u1, u2), -1.0, 1.0);
+    // Positive theta when o0, o1 fold toward +u1/+u2, matching dtheta/dxo0 = +(elen/l1_sq)*n1.
+    let sin_t = dot(cross(u2, u1), e / elen);
+    let theta = atan2(sin_t, cos_t);
+
+    let len0 = hg.params.y;
+    var coeff = kb * len0 * (theta - hg.params.x);
+    let kappa_b = hg.params.w;
+    if (kappa_b > 0.0) {
+        let xto0 = state_buf[hg.idx.x].xyz;
+        let xto1 = state_buf[hg.idx.y].xyz;
+        let xtp = state_buf[hg.idx.z].xyz;
+        let xtq = state_buf[hg.idx.w].xyz;
+        let et = xtq - xtp;
+        let etlen = length(et);
+        let nt1 = cross(xtp - xto0, xtq - xto0);
+        let nt2 = cross(xtq - xto1, xtp - xto1);
+        let lt1 = length(nt1);
+        let lt2 = length(nt2);
+        if (etlen > 1.0e-7 && lt1 > 1.0e-7 && lt2 > 1.0e-7) {
+            let ut1 = nt1 / lt1;
+            let ut2 = nt2 / lt2;
+            let th_prev = atan2(dot(cross(ut2, ut1), et / etlen), clamp(dot(ut1, ut2), -1.0, 1.0));
+            coeff = coeff + kappa_b * len0 * (theta - th_prev) * pcfg.inv_h;
+        }
+    }
+
+    if (slot == 0u) {
+        return coeff * (elen / l1_sq) * n1;
+    } else if (slot == 1u) {
+        return coeff * (elen / l2_sq) * n2;
+    }
+    let inv_e = 1.0 / elen;
+    let d_p1 = dot(xq - xo0, e) * inv_e;
+    let d_p2 = dot(xq - xo1, e) * inv_e;
+    let d_q1 = dot(xo0 - xp, e) * inv_e;
+    let d_q2 = dot(xo1 - xp, e) * inv_e;
+    if (slot == 2u) {
+        return coeff * (-(d_p1 / l1_sq) * n1 - (d_p2 / l2_sq) * n2);
+    }
+    return coeff * (-(d_q1 / l1_sq) * n1 - (d_q2 / l2_sq) * n2);
+}
+
+// Stable Neo-Hookean volumetric tetrahedron gradient (Smith et al. 2018).
+fn tet_grad(td: TetData, corner: u32) -> vec3<f32> {
+    let x0 = pos[td.idx.x].xyz;
+    let x1 = pos[td.idx.y].xyz;
+    let x2 = pos[td.idx.z].xyz;
+    let x3 = pos[td.idx.w].xyz;
+    let ds = mat3x3<f32>(x1 - x0, x2 - x0, x3 - x0);
+    let dm_inv = mat3x3<f32>(td.dm0.xyz, td.dm1.xyz, td.dm2.xyz);
+    let f = ds * dm_inv;
+    let vol = td.dm0.w;
+    let lam = td.dm1.w;
+    let mu = td.dm2.w;
+
+    let j = determinant(f);
+    let alpha = 1.0 + mu / max(lam, 1.0e-6);
+    let c0 = cross(f[1], f[2]);
+    let c1 = cross(f[2], f[0]);
+    let c2 = cross(f[0], f[1]);
+    let dj_df = mat3x3<f32>(c0, c1, c2);
+    let s_j = lam * (j - alpha);
+    let p = mat3x3<f32>(
+        mu * f[0] + s_j * dj_df[0],
+        mu * f[1] + s_j * dj_df[1],
+        mu * f[2] + s_j * dj_df[2],
+    );
+    // H = vol * P * Dm^-T
+    let g1 = vol * (p[0] * dm_inv[0].x + p[1] * dm_inv[1].x + p[2] * dm_inv[2].x);
+    let g2 = vol * (p[0] * dm_inv[0].y + p[1] * dm_inv[1].y + p[2] * dm_inv[2].y);
+    let g3 = vol * (p[0] * dm_inv[0].z + p[1] * dm_inv[1].z + p[2] * dm_inv[2].z);
+    if (corner == 1u) { return g1; }
+    if (corner == 2u) { return g2; }
+    if (corner == 3u) { return g3; }
+    return -(g1 + g2 + g3);
+}
+
+// Smooth Coulomb friction gradient (matching upstream nedo/energy/contact.py).
+fn friction_grad(slip: vec3<f32>, normal: vec3<f32>, load: f32, eps: f32) -> vec3<f32> {
+    let tang = slip - dot(slip, normal) * normal;
+    let dist = length(tang);
+    if (dist <= 1.0e-12 || load <= 0.0) { return vec3<f32>(0.0); }
+    let ratio = min(dist / max(eps, 1.0e-9), 1.0);
+    let deriv = select(load, load * ratio * (2.0 - ratio), dist < eps);
+    let g = deriv * (tang / dist);
+    return g - dot(g, normal) * normal;
+}
+
+@compute @workgroup_size(64)
+fn eval_grad_elements(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let i = lin_id(gid, nwg);
+    let n = pcfg.n_verts;
+    if (i >= n) { return; }
+    let xi = pos[i];
+    if (xi.w <= 0.0) {
+        vecs[i] = vec4<f32>(0.0); // w = 0 marks pinned/kinematic
+        return;
+    }
+    let mass = 1.0 / xi.w;
+    let mh = mass * pcfg.inv_h * pcfg.inv_h;
+    let yi = state_buf[3u * n + i].xyz;
+    var grad = mh * (xi.xyz - yi);
+
+    // Cloth membrane triangles
+    let t0 = topo[pcfg.off_vt_off + i];
+    let t1 = topo[pcfg.off_vt_off + i + 1u];
+    for (var a = t0; a < t1; a++) {
+        let item = topo[pcfg.off_vt_items + a];
+        grad = grad + membrane_grad(tris[item >> 2u], item & 3u);
+    }
+
+    // Cloth bending hinges
+    let h0 = topo[pcfg.off_vh_off + i];
+    let h1 = topo[pcfg.off_vh_off + i + 1u];
+    for (var a = h0; a < h1; a++) {
+        let item = topo[pcfg.off_vh_items + a];
+        grad = grad + hinge_grad(hinges[item >> 2u], item & 3u);
+    }
+
+    // Volumetric Stable Neo-Hookean tets
+    if (pcfg.n_tets > 0u) {
+        let e0 = topo[pcfg.off_vtet_off + i];
+        let e1 = topo[pcfg.off_vtet_off + i + 1u];
+        for (var a = e0; a < e1; a++) {
+            let item = topo[pcfg.off_vtet_items + a];
+            grad = grad + tet_grad(tets[item >> 2u], item & 3u);
+        }
+    }
+
+    // Ground plane contact + friction
+    if (pcfg.has_ground != 0u) {
+        let pen = pcfg.ground_y - xi.y;
+        if (pen > 0.0) {
+            let load = pcfg.ground_k * pen;
+            grad.y = grad.y - load;
+            if (pcfg.ground_mu > 0.0) {
+                let slip = xi.xyz - state_buf[i].xyz;
+                grad = grad + friction_grad(slip, vec3<f32>(0.0, 1.0, 0.0), pcfg.ground_mu * load, pcfg.friction_eps * pcfg.h);
+            }
+        }
+    }
+
+    vecs[i] = vec4<f32>(grad, 1.0); // w = 1 marks free dynamic vertex
+}
+
+@compute @workgroup_size(64)
+fn propose_step(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let i = lin_id(gid, nwg);
+    let n = pcfg.n_verts;
+    if (i >= n) { return; }
+    let x = pos[i];
+    vecs[5u * n + i] = x; // x_before
+    if (x.w <= 0.0) { return; }
+    let scale = exp(clamp(
+        vec3<f32>(meta_stats[META_LOG_SCALE], meta_stats[META_LOG_SCALE + 1u], meta_stats[META_LOG_SCALE + 2u]),
+        vec3<f32>(NEDO_MIN_LOG_SCALE),
+        vec3<f32>(pcfg.max_log_scale),
+    ));
+    let delta = scale * vecs[4u * n + i].xyz;
+    let dx = state_buf[4u * n + i].xyz + delta;
+    state_buf[4u * n + i] = vec4<f32>(dx, 0.0);
+    pos[i] = vec4<f32>(state_buf[n + i].xyz + dx, x.w);
+}
+
+@compute @workgroup_size(64)
+fn accept_step(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let i = lin_id(gid, nwg);
+    let n = pcfg.n_verts;
+    if (i >= n) { return; }
+    let x = pos[i];
+    let is_free = x.w > 0.0;
+    vecs[2u * n + i] = select(vec4<f32>(0.0), vecs[n + i], is_free); // last_grad = raw_grad
+    let actual = select(vec3<f32>(0.0), x.xyz - vecs[5u * n + i].xyz, is_free);
+    vecs[3u * n + i] = vec4<f32>(actual, 0.0); // last_upd = pos - x_before
+}
+
+@compute @workgroup_size(64)
+fn finish_velocity(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let i = lin_id(gid, nwg);
+    let n = pcfg.n_verts;
+    if (i >= n) { return; }
+    let x = pos[i];
+    if (x.w <= 0.0) { return; }
+    let v = (x.xyz - state_buf[i].xyz) * pcfg.inv_h;
+    state_buf[2u * n + i] = vec4<f32>(v, 0.0);
+}
