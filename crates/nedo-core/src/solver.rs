@@ -745,7 +745,7 @@ impl NedoSolver {
             off_vc_items,
         };
 
-        let cell_size = (cfg.query_radius * 2.0).max(0.015) as f32;
+        let cell_size = cfg.query_radius.max(0.015) as f32;
         let ccfg_gpu = ContactParamsGpu {
             n_verts: n,
             n_tris: prob.tris.len() as u32,

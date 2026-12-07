@@ -373,11 +373,10 @@ fn hash_insert_cloth_tris(
     let a = state_buf[n + t.x].xyz; // xref
     let b = state_buf[n + t.y].xyz;
     let c = state_buf[n + t.z].xyz;
-    let pad = vec3<f32>(ccfg.query_radius);
-    let lo = min(a, min(b, c)) - pad;
-    let hi = max(a, max(b, c)) + pad;
+    let lo = min(a, min(b, c));
+    let hi = max(a, max(b, c));
     let cmin = vec3<i32>(floor(lo * ccfg.inv_cell));
-    let cmax = min(vec3<i32>(floor(hi * ccfg.inv_cell)), cmin + vec3<i32>(4));
+    let cmax = min(vec3<i32>(floor(hi * ccfg.inv_cell)), cmin + vec3<i32>(12));
     for (var cx = cmin.x; cx <= cmax.x; cx++) {
         for (var cy = cmin.y; cy <= cmax.y; cy++) {
             for (var cz = cmin.z; cz <= cmax.z; cz++) {
@@ -400,29 +399,40 @@ fn detect_vt_pairs(
     let n = ccfg.n_verts;
     if (v >= n || ccfg.self_contact == 0u) { return; }
     let pv = state_buf[n + v].xyz; // xref
-    let cell = vec3<i32>(floor(pv * ccfg.inv_cell));
-    let h = hash_cell(cell.x, cell.y, cell.z);
-    let cnt = min(atomicLoad(&hash_buf[h]), ccfg.bucket_cap);
+    let pad = vec3<f32>(ccfg.query_radius);
+    let cmin = vec3<i32>(floor((pv - pad) * ccfg.inv_cell));
+    let cmax = min(vec3<i32>(floor((pv + pad) * ccfg.inv_cell)), cmin + vec3<i32>(2));
     let rq2 = ccfg.query_radius * ccfg.query_radius;
-    for (var s = 0u; s < cnt; s++) {
-        let ti = atomicLoad(&hash_buf[hlay.off_buckets + h * ccfg.bucket_cap + s]);
-        let t = cloth_tris[ti];
-        // Skip self-incident triangles
-        if (t.x == v || t.y == v || t.z == v) { continue; }
-        let a = state_buf[n + t.x].xyz;
-        let b = state_buf[n + t.y].xyz;
-        let c = state_buf[n + t.z].xyz;
-        let lo = min(a, min(b, c));
-        let hi = max(a, max(b, c));
-        let gap = max(max(lo - pv, pv - hi), vec3<f32>(0.0));
-        if (dot(gap, gap) > rq2) { continue; }
-        let ct = closest_on_tri(pv, a, b, c);
-        let d = pv - ct.p;
-        if (dot(d, d) <= rq2) {
-            let pid = atomicAdd(&hash_buf[hlay.off_pairs], 1u);
-            if (pid < ccfg.max_vt_pairs) {
-                atomicStore(&hash_buf[hlay.off_pairs + 2u + pid * 2u], v);
-                atomicStore(&hash_buf[hlay.off_pairs + 2u + pid * 2u + 1u], ti);
+    for (var cx = cmin.x; cx <= cmax.x; cx++) {
+        for (var cy = cmin.y; cy <= cmax.y; cy++) {
+            for (var cz = cmin.z; cz <= cmax.z; cz++) {
+                let h = hash_cell(cx, cy, cz);
+                let cnt = min(atomicLoad(&hash_buf[h]), ccfg.bucket_cap);
+                let base = hlay.off_buckets + h * ccfg.bucket_cap;
+                for (var s = 0u; s < cnt; s++) {
+                    let ti = atomicLoad(&hash_buf[base + s]);
+                    let t = cloth_tris[ti];
+                    // Skip self-incident triangles
+                    if (t.x == v || t.y == v || t.z == v) { continue; }
+                    let a = state_buf[n + t.x].xyz;
+                    let b = state_buf[n + t.y].xyz;
+                    let c = state_buf[n + t.z].xyz;
+                    let lo = min(a, min(b, c));
+                    let hi = max(a, max(b, c));
+                    let gap = max(max(lo - pv, pv - hi), vec3<f32>(0.0));
+                    if (dot(gap, gap) > rq2) { continue; }
+                    let ct = closest_on_tri(pv, a, b, c);
+                    let d = pv - ct.p;
+                    if (dot(d, d) > rq2) { continue; }
+                    // Canonical cell deduplication: emit only from the unpadded cell containing ct.p.
+                    let c_canon = vec3<i32>(floor(ct.p * ccfg.inv_cell));
+                    if (c_canon.x != cx || c_canon.y != cy || c_canon.z != cz) { continue; }
+                    let pid = atomicAdd(&hash_buf[hlay.off_pairs], 1u);
+                    if (pid < ccfg.max_vt_pairs) {
+                        atomicStore(&hash_buf[hlay.off_pairs + 2u + pid * 2u], v);
+                        atomicStore(&hash_buf[hlay.off_pairs + 2u + pid * 2u + 1u], ti);
+                    }
+                }
             }
         }
     }
@@ -452,11 +462,10 @@ fn hash_insert_cloth_edges(
     let n = ccfg.n_verts;
     let a = state_buf[n + e.x].xyz; // xref
     let b = state_buf[n + e.y].xyz;
-    let pad = vec3<f32>(ccfg.query_radius);
-    let lo = min(a, b) - pad;
-    let hi = max(a, b) + pad;
+    let lo = min(a, b);
+    let hi = max(a, b);
     let cmin = vec3<i32>(floor(lo * ccfg.inv_cell));
-    let cmax = min(vec3<i32>(floor(hi * ccfg.inv_cell)), cmin + vec3<i32>(4));
+    let cmax = min(vec3<i32>(floor(hi * ccfg.inv_cell)), cmin + vec3<i32>(12));
     for (var cx = cmin.x; cx <= cmax.x; cx++) {
         for (var cy = cmin.y; cy <= cmax.y; cy++) {
             for (var cz = cmin.z; cz <= cmax.z; cz++) {
@@ -483,8 +492,9 @@ fn detect_ee_pairs(
     let q0 = state_buf[n + ed0.y].xyz;
     let lo0 = min(p0, q0);
     let hi0 = max(p0, q0);
-    let cmin = vec3<i32>(floor(lo0 * ccfg.inv_cell));
-    let cmax = min(vec3<i32>(floor(hi0 * ccfg.inv_cell)), cmin + vec3<i32>(4));
+    let pad = vec3<f32>(ccfg.query_radius);
+    let cmin = vec3<i32>(floor((lo0 - pad) * ccfg.inv_cell));
+    let cmax = min(vec3<i32>(floor((hi0 + pad) * ccfg.inv_cell)), cmin + vec3<i32>(14));
     let rq2 = ccfg.query_radius * ccfg.query_radius;
 
     for (var cx = cmin.x; cx <= cmax.x; cx++) {
@@ -509,8 +519,8 @@ fn detect_ee_pairs(
                     if (cs.s <= 0.01 || cs.s >= 0.99 || cs.t <= 0.01 || cs.t >= 0.99) { continue; }
                     let dv = cs.c1 - cs.c2;
                     if (dot(dv, dv) > rq2) { continue; }
-                    // Canonical cell deduplication: emit only from the cell containing cs.c1.
-                    let c_canon = vec3<i32>(floor(cs.c1 * ccfg.inv_cell));
+                    // Canonical cell deduplication: emit only from the unpadded cell of e1 containing cs.c2.
+                    let c_canon = vec3<i32>(floor(cs.c2 * ccfg.inv_cell));
                     if (c_canon.x != cx || c_canon.y != cy || c_canon.z != cz) { continue; }
                     let pid = atomicAdd(&hash_buf[hlay.off_ee_pairs], 1u);
                     if (pid < hlay.max_ee_pairs) {
@@ -893,7 +903,7 @@ fn dat_vt_pass(
     if (denom <= 1.0e-12) { return; }
 
     let ratio = clamp(move_v / denom, 0.05, 0.95);
-    let clearance = max(d - 0.5 * ccfg.cloth_radius, 0.0);
+    let clearance = max(d - 0.6 * ccfg.cloth_radius, 0.0);
     let allow_v = ccfg.dat_gamma * clearance * ratio;
     let allow_t = ccfg.dat_gamma * clearance * (1.0 - ratio);
 
@@ -944,7 +954,7 @@ fn dat_ee_pass(
     if (denom <= 1.0e-12) { return; }
 
     let ratio = clamp(move_0 / denom, 0.05, 0.95);
-    let clearance = max(d - 0.5 * ccfg.cloth_radius, 0.0);
+    let clearance = max(d - 0.6 * ccfg.cloth_radius, 0.0);
     let allow_0 = ccfg.dat_gamma * clearance * ratio;
     let allow_1 = ccfg.dat_gamma * clearance * (1.0 - ratio);
 
