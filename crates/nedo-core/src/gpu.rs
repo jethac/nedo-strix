@@ -55,7 +55,7 @@ impl ComputeTier {
     }
 }
 
-/// Shared GPU handle owned by `nedo-core` or borrowed from a host (`atelier-engine-nedo`).
+/// Shared GPU handle owned by `nedo-core` or borrowed from an external `wgpu` host.
 #[derive(Clone, Debug)]
 pub struct NedoGpu {
     pub device: Arc<wgpu::Device>,

@@ -94,7 +94,7 @@ pub struct Spring {
     pub damping: f64,
 }
 
-/// Barycentric seam sample joining two triangle points (Atelier sewing & upstream StitchEnergy).
+/// Barycentric seam sample joining two triangle points (garment sewing / `StitchEnergy`).
 #[derive(Clone, Copy, Debug)]
 pub struct SeamSample {
     pub tri_a: [u32; 3],
