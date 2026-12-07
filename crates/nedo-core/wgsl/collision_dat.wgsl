@@ -377,7 +377,7 @@ fn hash_insert_cloth_tris(
     let lo = min(a, min(b, c)) - pad;
     let hi = max(a, max(b, c)) + pad;
     let cmin = vec3<i32>(floor(lo * ccfg.inv_cell));
-    let cmax = min(vec3<i32>(floor(hi * ccfg.inv_cell)), cmin + vec3<i32>(3));
+    let cmax = min(vec3<i32>(floor(hi * ccfg.inv_cell)), cmin + vec3<i32>(4));
     for (var cx = cmin.x; cx <= cmax.x; cx++) {
         for (var cy = cmin.y; cy <= cmax.y; cy++) {
             for (var cz = cmin.z; cz <= cmax.z; cz++) {
@@ -456,7 +456,7 @@ fn hash_insert_cloth_edges(
     let lo = min(a, b) - pad;
     let hi = max(a, b) + pad;
     let cmin = vec3<i32>(floor(lo * ccfg.inv_cell));
-    let cmax = min(vec3<i32>(floor(hi * ccfg.inv_cell)), cmin + vec3<i32>(3));
+    let cmax = min(vec3<i32>(floor(hi * ccfg.inv_cell)), cmin + vec3<i32>(4));
     for (var cx = cmin.x; cx <= cmax.x; cx++) {
         for (var cy = cmin.y; cy <= cmax.y; cy++) {
             for (var cz = cmin.z; cz <= cmax.z; cz++) {
@@ -484,7 +484,7 @@ fn detect_ee_pairs(
     let lo0 = min(p0, q0);
     let hi0 = max(p0, q0);
     let cmin = vec3<i32>(floor(lo0 * ccfg.inv_cell));
-    let cmax = min(vec3<i32>(floor(hi0 * ccfg.inv_cell)), cmin + vec3<i32>(3));
+    let cmax = min(vec3<i32>(floor(hi0 * ccfg.inv_cell)), cmin + vec3<i32>(4));
     let rq2 = ccfg.query_radius * ccfg.query_radius;
 
     for (var cx = cmin.x; cx <= cmax.x; cx++) {
@@ -550,13 +550,15 @@ fn eval_ee_contact_grad(
 
     let nrm = dv / d;
     let pen = r - d;
-    let load = ccfg.cloth_k * (pen / max(r, 1.0e-6)) * pen;
-    var gv = -load * nrm;
+    let load = ccfg.cloth_k * pen * (0.20 + pen / max(r, 1.0e-6));
+    let p0_prev = (1.0 - cs.s) * state_buf[ed0.x].xyz + cs.s * state_buf[ed0.y].xyz;
+    let p1_prev = (1.0 - cs.t) * state_buf[ed1.x].xyz + cs.t * state_buf[ed1.y].xyz;
+    let rel_disp = (cs.c1 - p0_prev) - (cs.c2 - p1_prev);
+    let vn = dot(rel_disp, nrm) * ccfg.inv_h;
+    let damp_n = select(0.0, -0.02 * ccfg.cloth_k * vn * (pen / max(r, 1.0e-6)), vn < 0.0);
+    var gv = -(load + damp_n) * nrm;
     if (ccfg.cloth_mu > 0.0) {
-        let p0_prev = (1.0 - cs.s) * state_buf[ed0.x].xyz + cs.s * state_buf[ed0.y].xyz;
-        let p1_prev = (1.0 - cs.t) * state_buf[ed1.x].xyz + cs.t * state_buf[ed1.y].xyz;
-        let slip = (cs.c1 - p0_prev) - (cs.c2 - p1_prev);
-        gv = gv + c_friction_grad(slip, nrm, ccfg.cloth_mu * load, ccfg.friction_eps_h);
+        gv = gv + c_friction_grad(rel_disp, nrm, ccfg.cloth_mu * load, ccfg.friction_eps_h);
     }
 
     scatter_vt_grad(ed0.x, (1.0 - cs.s) * gv);
@@ -611,14 +613,16 @@ fn eval_vt_contact_grad(
         if (fl > 1.0e-12) { nrm = f / fl; }
     }
     let pen = r - d;
-    let load = ccfg.cloth_k * (pen / max(r, 1.0e-6)) * pen;
-    var gv = -load * nrm;
+    let load = ccfg.cloth_k * pen * (0.20 + pen / max(r, 1.0e-6));
+    let p_prev = ct.bary.x * state_buf[tri.x].xyz
+        + ct.bary.y * state_buf[tri.y].xyz
+        + ct.bary.z * state_buf[tri.z].xyz;
+    let rel_disp = (xv - state_buf[v].xyz) - (ct.p - p_prev);
+    let vn = dot(rel_disp, nrm) * ccfg.inv_h;
+    let damp_n = select(0.0, -0.02 * ccfg.cloth_k * vn * (pen / max(r, 1.0e-6)), vn < 0.0);
+    var gv = -(load + damp_n) * nrm;
     if (ccfg.cloth_mu > 0.0) {
-        let p_prev = ct.bary.x * state_buf[tri.x].xyz
-            + ct.bary.y * state_buf[tri.y].xyz
-            + ct.bary.z * state_buf[tri.z].xyz;
-        let slip = (xv - state_buf[v].xyz) - (ct.p - p_prev);
-        gv = gv + c_friction_grad(slip, nrm, ccfg.cloth_mu * load, ccfg.friction_eps_h);
+        gv = gv + c_friction_grad(rel_disp, nrm, ccfg.cloth_mu * load, ccfg.friction_eps_h);
     }
 
     scatter_vt_grad(v, gv);
@@ -889,8 +893,9 @@ fn dat_vt_pass(
     if (denom <= 1.0e-12) { return; }
 
     let ratio = clamp(move_v / denom, 0.05, 0.95);
-    let allow_v = ccfg.dat_gamma * d * ratio;
-    let allow_t = ccfg.dat_gamma * d * (1.0 - ratio);
+    let clearance = max(d - 0.5 * ccfg.cloth_radius, 0.0);
+    let allow_v = ccfg.dat_gamma * clearance * ratio;
+    let allow_t = ccfg.dat_gamma * clearance * (1.0 - ratio);
 
     if (move_v > allow_v) {
         push_dat_t(v, allow_v / move_v);
@@ -939,8 +944,9 @@ fn dat_ee_pass(
     if (denom <= 1.0e-12) { return; }
 
     let ratio = clamp(move_0 / denom, 0.05, 0.95);
-    let allow_0 = ccfg.dat_gamma * d * ratio;
-    let allow_1 = ccfg.dat_gamma * d * (1.0 - ratio);
+    let clearance = max(d - 0.5 * ccfg.cloth_radius, 0.0);
+    let allow_0 = ccfg.dat_gamma * clearance * ratio;
+    let allow_1 = ccfg.dat_gamma * clearance * (1.0 - ratio);
 
     let mp0 = -dot(nrm, dx_p0);
     if (mp0 > allow_0) { push_dat_t(ed0.x, allow_0 / mp0); }

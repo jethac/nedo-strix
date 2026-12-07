@@ -21,7 +21,7 @@ const NEDO_POOL_BUCKETS: u32 = 16;
 const META_F32_LEN: usize = 196;
 const META_LOG_SCALE_OFF: usize = 192;
 const HASH_SIZE: u32 = 65536;
-const BUCKET_CAP: u32 = 16;
+const BUCKET_CAP: u32 = 48;
 const COL_HASH_SIZE: u32 = 32768;
 const COL_BUCKET_CAP: u32 = 128;
 const COL_HASH_MIN_TRIS: u32 = 256;
@@ -659,7 +659,7 @@ impl NedoSolver {
             cons_data.push([0.0; 4]);
         }
 
-        let max_vt_pairs = (n_safe * 16).max(4096);
+        let max_vt_pairs = (n_safe * 16).max(8192);
         let max_ee_pairs = if cfg.self_contact && n_edges > 0 {
             (n_safe * 8).max(2048)
         } else {
@@ -745,7 +745,7 @@ impl NedoSolver {
             off_vc_items,
         };
 
-        let cell_size = (cfg.query_radius * 2.5).max(0.015) as f32;
+        let cell_size = (cfg.query_radius * 2.0).max(0.015) as f32;
         let ccfg_gpu = ContactParamsGpu {
             n_verts: n,
             n_tris: prob.tris.len() as u32,
