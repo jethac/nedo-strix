@@ -536,3 +536,192 @@ fn edge_edge_crossing_ribbons_do_not_pass_through() {
         st.ee_pairs
     );
 }
+
+#[test]
+fn dat_preserves_tangential_sliding_on_curved_collider() {
+    let gpu = NedoGpu::new_headless().expect("GPU adapter");
+    // Frictionless sphere at origin (r = 0.15 m) with a small cloth patch resting on top (y = 0.153 m)
+    // pulled sideways (+X) by compliant attachments; DAT must block inward penetration without
+    // locking tangential sliding around the sphere curvature.
+    let mut sphere = build_sphere(0.15, 14, 24);
+    sphere.radius = 0.004;
+    sphere.stiffness = 3000.0;
+    sphere.friction = 0.0;
+
+    let mut prob = build_grid(5, 5, 0.08, 0.08, 0.153, 0.0);
+    for p in &mut prob.positions {
+        // build_grid sets y = y_off - v, z = z_off; lift onto horizontal XZ cap above sphere
+        let u = p[0];
+        let v = 0.153 - p[1] - 0.04;
+        *p = [u, 0.153, v];
+    }
+    prob.materials = vec![ClothMaterial {
+        friction: 0.0,
+        ..ClothMaterial::isotropic(100.0, 40.0, 1e-4, 0.2)
+    }];
+    prob.colliders.push(sphere);
+    // Pull right-edge vertices tangentially toward x = +0.10, y = 0.14
+    for j in 0..5 {
+        let idx = (j * 5 + 4) as u32;
+        let z = prob.positions[idx as usize][2];
+        prob.compliant_attachments.push(CompliantAttachment {
+            vertex: idx,
+            target: [0.10, 0.14, z],
+            stiffness: 80.0,
+            ramp_start: 0.0,
+            ramp_duration: 0.0,
+        });
+    }
+
+    let cfg = SimConfig {
+        dt: 1.0 / 120.0,
+        iterations: 15,
+        gravity: [0.0, -9.80665, 0.0],
+        damping_rate: 2.0,
+        self_contact: false,
+        enable_dat: true,
+        ..Default::default()
+    };
+    let mut solver = NedoSolver::new(gpu, &prob, cfg).expect("solver");
+    solver.step_many(60);
+    let st = solver.read_stats().expect("stats");
+    assert_eq!(st.nonfinite, 0);
+    let pos = solver.read_positions().expect("pos");
+    let mean_x: f64 = pos.iter().map(|p| p[0] as f64).sum::<f64>() / pos.len() as f64;
+    let min_r = pos
+        .iter()
+        .map(|p| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt())
+        .fold(f32::INFINITY, f32::min);
+    assert!(
+        mean_x > 0.03,
+        "DAT locked tangential sliding on curved collider: mean_x={mean_x:.4}m"
+    );
+    assert!(
+        min_r > 0.146,
+        "cloth penetrated 0.15m sphere during tangential slide: min_r={min_r:.4}m"
+    );
+}
+
+#[test]
+fn seam_exclusion_closes_gathered_seam_with_self_contact() {
+    let gpu = NedoGpu::new_headless().expect("GPU adapter");
+    // Two facing panels joined by a seam along x=0 with self_contact=true and enable_dat=true.
+    // Seam-linked exclusion must let the sewn edges close to < 2 mm instead of fighting VT/EE repulsion.
+    let (nx, ny) = (6usize, 6usize);
+    let mut prob = build_grid(nx, ny, 0.20, 0.20, 0.4, 0.0);
+    for p in &mut prob.positions {
+        p[0] -= 0.13;
+    }
+    let panel_b = build_grid(nx, ny, 0.20, 0.20, 0.4, 0.0);
+    let base = prob.positions.len() as u32;
+    for mut p in panel_b.positions {
+        p[0] += 0.13;
+        prob.positions.push(p);
+    }
+    prob.velocities.extend(panel_b.velocities);
+    prob.masses.extend(panel_b.masses);
+    prob.pinned.extend(panel_b.pinned);
+    prob.uv.extend(panel_b.uv);
+    for t in &panel_b.tris {
+        prob.tris.push([t[0] + base, t[1] + base, t[2] + base]);
+        prob.tri_material.push(0);
+    }
+    prob.pinned[0] = true;
+    prob.pinned[nx - 1] = true;
+
+    for j in 0..ny - 1 {
+        let va0 = (j * nx + (nx - 1)) as u32;
+        let va1 = ((j + 1) * nx + (nx - 1)) as u32;
+        let va_in = (j * nx + (nx - 2)) as u32;
+        let vb0 = base + (j * nx) as u32;
+        let vb1 = base + ((j + 1) * nx) as u32;
+        let vb_in = base + (j * nx + 1) as u32;
+        for &w in &[0.0f64, 0.5, 1.0] {
+            prob.seams.push(SeamSample {
+                tri_a: [va0, va1, va_in],
+                bary_a: [1.0 - w, w, 0.0],
+                tri_b: [vb0, vb1, vb_in],
+                bary_b: [1.0 - w, w, 0.0],
+                rest_len: 0.0,
+                stiffness: 1500.0,
+                damping: 0.5,
+                ramp_start: 0.0,
+                ramp_duration: 0.05,
+            });
+        }
+    }
+
+    let cfg = SimConfig {
+        dt: 1.0 / 120.0,
+        iterations: 20,
+        gravity: [0.0, 0.0, 0.0],
+        damping_rate: 2.5,
+        self_contact: true,
+        enable_dat: true,
+        cloth_contact_radius: 0.003,
+        cloth_contact_stiffness: 1000.0,
+        query_radius: 0.012,
+        ..Default::default()
+    };
+    let mut solver = NedoSolver::new(gpu, &prob, cfg).expect("solver");
+    solver.step_many(90);
+    let st = solver.read_stats().expect("stats");
+    assert_eq!(st.nonfinite, 0);
+    let pos = solver.read_positions().expect("pos");
+    let mut max_gap = 0.0f64;
+    for j in 0..ny {
+        let pa = pos[j * nx + (nx - 1)];
+        let pb = pos[base as usize + j * nx];
+        let d = ((pa[0] - pb[0]).powi(2) + (pa[1] - pb[1]).powi(2) + (pa[2] - pb[2]).powi(2))
+            .sqrt() as f64;
+        max_gap = max_gap.max(d);
+    }
+    assert!(
+        max_gap < 0.002,
+        "seam-linked self-contact blocked seam closure: max_gap={max_gap:.4}m"
+    );
+}
+
+#[test]
+fn ramped_constraints_step_many_matches_single_step_trajectory() {
+    let gpu = NedoGpu::new_headless().expect("GPU adapter");
+    let (nx, ny) = (4usize, 4usize);
+    let mut prob = build_grid(nx, ny, 0.15, 0.15, 0.3, 0.0);
+    prob.pinned[0] = true;
+    prob.compliant_attachments.push(CompliantAttachment {
+        vertex: (nx - 1) as u32,
+        target: [0.2, 0.3, 0.0],
+        stiffness: 100.0,
+        ramp_start: 0.0,
+        ramp_duration: 0.2,
+    });
+    let cfg = SimConfig {
+        dt: 1.0 / 120.0,
+        iterations: 10,
+        damping_rate: 1.0,
+        self_contact: false,
+        enable_dat: false,
+        ..Default::default()
+    };
+
+    let mut s_batched = NedoSolver::new(gpu.clone(), &prob, cfg.clone()).expect("batched");
+    s_batched.step_many(12);
+    let p_batched = s_batched.read_positions().expect("pos batched");
+
+    let mut s_single = NedoSolver::new(gpu, &prob, cfg).expect("single");
+    for _ in 0..12 {
+        s_single.step_many(1);
+    }
+    let p_single = s_single.read_positions().expect("pos single");
+
+    let mut max_diff = 0.0f32;
+    for (a, b) in p_batched.iter().zip(&p_single) {
+        for k in 0..3 {
+            max_diff = max_diff.max((a[k] - b[k]).abs());
+        }
+    }
+    assert!(
+        max_diff < 1e-6,
+        "ramped chunking diverged from per-step trajectory: max_diff={max_diff:.3e}m"
+    );
+}

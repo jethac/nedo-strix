@@ -251,6 +251,8 @@ pub struct Topology {
     pub vert_tets: Csr,
     /// Vertex -> incident constraint items `(kind << 30) | (slot << 27) | idx`.
     pub vert_cons: Csr,
+    /// Vertex -> seam-partner vertices excluded from cloth-cloth self-contact.
+    pub seam_excl: Csr,
 }
 
 impl Topology {
@@ -397,6 +399,7 @@ impl Topology {
 
         // Constraint adjacency: kind 0 = spring, 1 = seam, 2 = compliant attachment.
         let mut vc_adj: Vec<Vec<u32>> = vec![Vec::new(); n];
+        let mut seam_excl_sets: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); n];
         for (si, sp) in prob.springs.iter().enumerate() {
             let (a, b) = (sp.a as usize, sp.b as usize);
             if a >= n || b >= n {
@@ -420,6 +423,28 @@ impl Topology {
                 }
                 vc_adj[va].push((1u32 << 30) | ((c as u32) << 27) | (si as u32));
                 vc_adj[vb].push((1u32 << 30) | (((c + 3) as u32) << 27) | (si as u32));
+            }
+            let mut active_a: Vec<u32> = (0..3)
+                .filter(|&c| sm.bary_a[c] > 1e-4)
+                .map(|c| sm.tri_a[c])
+                .collect();
+            if active_a.is_empty() {
+                active_a.extend_from_slice(&sm.tri_a);
+            }
+            let mut active_b: Vec<u32> = (0..3)
+                .filter(|&c| sm.bary_b[c] > 1e-4)
+                .map(|c| sm.tri_b[c])
+                .collect();
+            if active_b.is_empty() {
+                active_b.extend_from_slice(&sm.tri_b);
+            }
+            for &va in &active_a {
+                for &vb in &active_b {
+                    if va != vb {
+                        seam_excl_sets[va as usize].insert(vb);
+                        seam_excl_sets[vb as usize].insert(va);
+                    }
+                }
             }
             // Bridge sewn panels in the 1-ring GNN graph via each side's dominant vertex.
             let dom_a = sm
@@ -453,6 +478,10 @@ impl Topology {
             .into_iter()
             .map(|s| s.into_iter().collect())
             .collect();
+        let seam_excl_adj: Vec<Vec<u32>> = seam_excl_sets
+            .into_iter()
+            .map(|s| s.into_iter().collect())
+            .collect();
 
         Ok(Topology {
             n_verts: n as u32,
@@ -467,6 +496,7 @@ impl Topology {
             vert_hinges: Csr::from_adj(n, &vh_adj),
             vert_tets: Csr::from_adj(n, &vtet_adj),
             vert_cons: Csr::from_adj(n, &vc_adj),
+            seam_excl: Csr::from_adj(n, &seam_excl_adj),
         })
     }
 }

@@ -71,7 +71,11 @@ struct HashLayout {
     n_edges: u32,
     off_ee_pairs: u32,
     max_ee_pairs: u32,
-    _pad: u32,
+    off_se_off: u32,
+    off_se_items: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 const VT_GRAD_SCALE: f32 = 65536.0;
@@ -105,6 +109,17 @@ fn hash_col_cell(cx: i32, cy: i32, cz: i32) -> u32 {
     let hy = bitcast<u32>(cy) * 19349663u;
     let hz = bitcast<u32>(cz) * 83492791u;
     return (hx ^ hy ^ hz) & hlay.col_hash_mask;
+}
+
+fn is_seam_linked(u: u32, v: u32) -> bool {
+    let s0 = topo[hlay.off_se_off + u];
+    let s1 = topo[hlay.off_se_off + u + 1u];
+    for (var k = s0; k < s1; k++) {
+        if (topo[hlay.off_se_items + k] == v) {
+            return true;
+        }
+    }
+    return false;
 }
 
 struct ClosestTri {
@@ -399,6 +414,9 @@ fn detect_vt_pairs(
     let n = ccfg.n_verts;
     if (v >= n || ccfg.self_contact == 0u) { return; }
     let pv = state_buf[n + v].xyz; // xref
+    let v_se0 = topo[hlay.off_se_off + v];
+    let v_se1 = topo[hlay.off_se_off + v + 1u];
+    let has_se = v_se0 < v_se1;
     let pad = vec3<f32>(ccfg.query_radius);
     let cmin = vec3<i32>(floor((pv - pad) * ccfg.inv_cell));
     let cmax = min(vec3<i32>(floor((pv + pad) * ccfg.inv_cell)), cmin + vec3<i32>(2));
@@ -412,8 +430,19 @@ fn detect_vt_pairs(
                 for (var s = 0u; s < cnt; s++) {
                     let ti = atomicLoad(&hash_buf[base + s]);
                     let t = cloth_tris[ti];
-                    // Skip self-incident triangles
+                    // Skip self-incident triangles and seam-linked partner triangles
                     if (t.x == v || t.y == v || t.z == v) { continue; }
+                    if (has_se) {
+                        var skip = false;
+                        for (var k = v_se0; k < v_se1; k++) {
+                            let sv = topo[hlay.off_se_items + k];
+                            if (sv == t.x || sv == t.y || sv == t.z) {
+                                skip = true;
+                                break;
+                            }
+                        }
+                        if (skip) { continue; }
+                    }
                     let a = state_buf[n + t.x].xyz;
                     let b = state_buf[n + t.y].xyz;
                     let c = state_buf[n + t.z].xyz;
@@ -488,6 +517,8 @@ fn detect_ee_pairs(
     if (e0 >= hlay.n_edges || ccfg.self_contact == 0u || hlay.max_ee_pairs == 0u) { return; }
     let n = ccfg.n_verts;
     let ed0 = cloth_tris[hlay.off_edges + e0];
+    let has_se0 = topo[hlay.off_se_off + ed0.x] < topo[hlay.off_se_off + ed0.x + 1u]
+        || topo[hlay.off_se_off + ed0.y] < topo[hlay.off_se_off + ed0.y + 1u];
     let p0 = state_buf[n + ed0.x].xyz;
     let q0 = state_buf[n + ed0.y].xyz;
     let lo0 = min(p0, q0);
@@ -508,6 +539,7 @@ fn detect_ee_pairs(
                     if (e1 <= e0) { continue; }
                     let ed1 = cloth_tris[hlay.off_edges + e1];
                     if (ed0.x == ed1.x || ed0.x == ed1.y || ed0.y == ed1.x || ed0.y == ed1.y) { continue; }
+                    if (has_se0 && (is_seam_linked(ed0.x, ed1.x) || is_seam_linked(ed0.x, ed1.y) || is_seam_linked(ed0.y, ed1.x) || is_seam_linked(ed0.y, ed1.y))) { continue; }
                     let p1 = state_buf[n + ed1.x].xyz;
                     let q1 = state_buf[n + ed1.y].xyz;
                     let lo1 = min(p1, q1);
@@ -979,10 +1011,8 @@ fn empty_dat_acc() -> DatColAcc {
 }
 
 fn test_dat_col_tri(
-    i: u32,
     ti: u32,
     xr: vec3<f32>,
-    dx: vec3<f32>,
     rq: f32,
     acc_in: DatColAcc,
 ) -> DatColAcc {
@@ -1010,33 +1040,39 @@ fn test_dat_col_tri(
         acc.s1 = update_col_slot(acc.s1, cid, d2, dv, face, ct.p, vec3<f32>(0.0));
     } else if (acc.s2.hit == 0u || acc.s2.cid == cid) {
         acc.s2 = update_col_slot(acc.s2, cid, d2, dv, face, ct.p, vec3<f32>(0.0));
-    }
-
-    let d = sqrt(d2);
-    if (d > 1.0e-6 && dot(dv, face) > 0.0) {
-        let nrm = dv / d;
-        let approach = -dot(nrm, dx);
-        let clearance = max(d - 0.5 * ccfg.body_radius, 0.0);
-        let allow = ccfg.dat_gamma * clearance;
-        if (approach > allow) {
-            push_dat_t(i, allow / approach);
+    } else {
+        var far_k = 0u;
+        if (acc.s1.best_d2 > acc.s0.best_d2) { far_k = 1u; }
+        if (acc.s2.best_d2 > select(acc.s0.best_d2, acc.s1.best_d2, far_k == 1u)) { far_k = 2u; }
+        let far_d2 = select(acc.s0.best_d2, select(acc.s1.best_d2, acc.s2.best_d2, far_k == 2u), far_k != 0u);
+        if (d2 < far_d2) {
+            let fresh = update_col_slot(empty_col_slot(), cid, d2, dv, face, ct.p, vec3<f32>(0.0));
+            if (far_k == 0u) { acc.s0 = fresh; }
+            else if (far_k == 1u) { acc.s1 = fresh; }
+            else { acc.s2 = fresh; }
         }
     }
     return acc;
 }
 
-fn dat_block_interior_slot(i: u32, sl: ColSlot, dx: vec3<f32>) {
-    if (sl.hit == 0u) { return; }
+// Project out only the excessive inward normal component per collider solid while preserving
+// tangential sliding along curved collider surfaces.
+fn dat_project_col_slot(sl: ColSlot, dx_in: vec3<f32>) -> vec3<f32> {
+    if (sl.hit == 0u) { return dx_in; }
     let plen = length(sl.best_face_sum);
-    if (plen > 1.0e-12) {
-        let pseudo_n = sl.best_face_sum / plen;
-        if (dot(sl.best_dv, pseudo_n) < 0.0) {
-            let inward = -dot(pseudo_n, dx);
-            if (inward > 0.0) {
-                push_dat_t(i, 0.0);
-            }
-        }
+    if (plen <= 1.0e-12) { return dx_in; }
+    let pseudo_n = sl.best_face_sum / plen;
+    let d = sqrt(sl.best_d2);
+    let inside = dot(sl.best_dv, pseudo_n) < 0.0;
+    let nrm = select(pseudo_n, select(sl.best_dv / d, -sl.best_dv / d, inside), d > 1.0e-7);
+    let approach = -dot(nrm, dx_in);
+    if (approach <= 0.0) { return dx_in; }
+    let clearance = select(max(d - 0.5 * ccfg.body_radius, 0.0), 0.0, inside);
+    let allow = ccfg.dat_gamma * clearance;
+    if (approach > allow) {
+        return dx_in + (approach - allow) * nrm;
     }
+    return dx_in;
 }
 
 @compute @workgroup_size(64)
@@ -1046,10 +1082,11 @@ fn dat_col_pass(
 ) {
     let i = lin_id(gid, nwg);
     let n = ccfg.n_verts;
-    if (i >= n || ccfg.n_col_tris == 0u || ccfg.enable_dat == 0u || pos[i].w <= 0.0) { return; }
+    let pos_w = pos[i].w;
+    if (i >= n || ccfg.n_col_tris == 0u || ccfg.enable_dat == 0u || pos_w <= 0.0) { return; }
     let xr = state_buf[n + i].xyz;
-    let dx = state_buf[4u * n + i].xyz;
-    let dx_len = length(dx);
+    let dx0 = state_buf[4u * n + i].xyz;
+    let dx_len = length(dx0);
     if (dx_len <= 1.0e-12) { return; }
     let rq = ccfg.body_radius + dx_len + 0.005;
 
@@ -1057,7 +1094,7 @@ fn dat_col_pass(
 
     if (hlay.col_hash_mask == 0u) {
         for (var ti = 0u; ti < ccfg.n_col_tris; ti++) {
-            acc = test_dat_col_tri(i, ti, xr, dx, rq, acc);
+            acc = test_dat_col_tri(ti, xr, rq, acc);
         }
     } else {
         let inv_c = bitcast<f32>(hlay.col_inv_cell_bits);
@@ -1069,7 +1106,7 @@ fn dat_col_pass(
             let base = hlay.off_col_buckets + h * hlay.col_bucket_cap;
             for (var s = 0u; s < cnt; s++) {
                 let ti = atomicLoad(&hash_buf[base + s]);
-                acc = test_dat_col_tri(i, ti, xr, dx, rq, acc);
+                acc = test_dat_col_tri(ti, xr, rq, acc);
             }
         } else {
             let extra = vec3<f32>(rq - base_pad);
@@ -1084,7 +1121,7 @@ fn dat_col_pass(
                         let base = hlay.off_col_buckets + h * hlay.col_bucket_cap;
                         for (var s = 0u; s < cnt; s++) {
                             let ti = atomicLoad(&hash_buf[base + s]);
-                            acc = test_dat_col_tri(i, ti, xr, dx, rq, acc);
+                            acc = test_dat_col_tri(ti, xr, rq, acc);
                         }
                     }
                 }
@@ -1092,10 +1129,14 @@ fn dat_col_pass(
         }
     }
 
-    // Apply interior inward-motion block independently per collider solid using its true closest pseudonormal.
-    dat_block_interior_slot(i, acc.s0, dx);
-    dat_block_interior_slot(i, acc.s1, dx);
-    dat_block_interior_slot(i, acc.s2, dx);
+    var dx = dat_project_col_slot(acc.s0, dx0);
+    dx = dat_project_col_slot(acc.s1, dx);
+    dx = dat_project_col_slot(acc.s2, dx);
+    let diff = dx - dx0;
+    if (dot(diff, diff) > 0.0) {
+        state_buf[4u * n + i] = vec4<f32>(dx, 0.0);
+        pos[i] = vec4<f32>(xr + dx, pos_w);
+    }
 }
 
 @compute @workgroup_size(64)

@@ -152,7 +152,11 @@ struct HashLayoutGpu {
     n_edges: u32,
     off_ee_pairs: u32,
     max_ee_pairs: u32,
-    _pad: u32,
+    off_se_off: u32,
+    off_se_items: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 /// Output of a single network-only forward pass `(log_scale, directions, updates)`.
@@ -528,6 +532,10 @@ impl NedoSolver {
         topo_blob.extend_from_slice(&topo.vert_cons.offsets);
         let off_vc_items = topo_blob.len() as u32;
         topo_blob.extend_from_slice(&topo.vert_cons.items);
+        let off_se_off = topo_blob.len() as u32;
+        topo_blob.extend_from_slice(&topo.seam_excl.offsets);
+        let off_se_items = topo_blob.len() as u32;
+        topo_blob.extend_from_slice(&topo.seam_excl.items);
         if topo_blob.is_empty() {
             topo_blob.push(0);
         }
@@ -702,7 +710,11 @@ impl NedoSolver {
             n_edges,
             off_ee_pairs,
             max_ee_pairs,
-            _pad: 0,
+            off_se_off,
+            off_se_items,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
         };
 
         let vel_damp = if cfg.damping_rate > 0.0 {
@@ -1331,6 +1343,11 @@ impl NedoSolver {
             return;
         }
         pass.set_bind_group(0, &self.bg_col, &[]);
+        if self.n_col_tris > 0 {
+            let (vx, vy) = dispatch_2d(self.n_verts.div_ceil(64));
+            pass.set_pipeline(&self.pl_dat_col);
+            pass.dispatch_workgroups(vx, vy, 1);
+        }
         if self.cfg.self_contact && self.n_tris > 0 {
             let (px, py) = dispatch_2d(self.max_vt_pairs.div_ceil(64));
             pass.set_pipeline(&self.pl_dat_vt);
@@ -1340,11 +1357,6 @@ impl NedoSolver {
                 pass.set_pipeline(&self.pl_dat_ee);
                 pass.dispatch_workgroups(epx, epy, 1);
             }
-        }
-        if self.n_col_tris > 0 {
-            let (vx, vy) = dispatch_2d(self.n_verts.div_ceil(64));
-            pass.set_pipeline(&self.pl_dat_col);
-            pass.dispatch_workgroups(vx, vy, 1);
         }
         let (vx, vy) = dispatch_2d(self.n_verts.div_ceil(64));
         pass.set_pipeline(&self.pl_dat_apply);
@@ -1418,7 +1430,7 @@ impl NedoSolver {
         let mut remaining = steps;
         while remaining > 0 {
             let max_steps_per_cmd = if self.has_ramped_constraints && self.time_s < self.max_ramp_end_s + self.cfg.dt {
-                base_chunk.min(4)
+                1
             } else {
                 base_chunk
             };
