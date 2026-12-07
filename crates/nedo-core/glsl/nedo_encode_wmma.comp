@@ -1,0 +1,302 @@
+#version 460 core
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// WMMA v2 Stage 2: Encode (B = 64 vertices, local_size_x = 256).
+// - Coalesced 128-bit uvec4 weight staging into LDS (smem_w) & 128-bit hv_v8 stores
+// - Zero sg_tile round-trips: stride=0 bias load + in-register SiLU + direct coopMatStore
+// - 4-thread-per-vertex subgroupShuffleXor LayerNorm (zero barriers, 100% thread utilization)
+// - Balanced 24-VGPR accumulator footprint on both RDNA wave64 (n_sg=4) and NVIDIA/RDNA wave32 (n_sg=8).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define NEDO_B 64u
+#define NEDO_W 96u
+#define NEDO_W8 12u
+#define STRIDE_IN 24u
+#define STRIDE_96 104u
+
+const float NEDO_TINY = 1.1754944e-38;
+const float NEDO_LN_EPS = 1.0e-5;
+
+const uint OFF_W1_V8 = 0u;      // 0 / 8
+const uint OFF_W2_V8 = 192u;    // 1536 / 8
+
+const uint OFF_B1 = 0u;
+const uint OFF_B2 = 96u;
+const uint OFF_N1_G = 192u;
+const uint OFF_N1_B = 288u;
+
+const uint META_PEAK = 0u;
+const uint META_SUMSQ = 64u;
+const uint META_FREE = 128u;
+const uint META_LOG_SCALE = 192u;
+
+layout(set = 0, binding = 0, std140) uniform NedoParams {
+    uint n_verts;
+    uint n_parts;
+    uint v_off_f16;
+    uint graph_nbr_off;
+    float pool_scale;
+    float initial_log_scale;
+    float max_log_scale;
+    uint _pad;
+} params;
+
+layout(set = 0, binding = 1, std430) readonly buffer WeightsV8 { uvec4 w_v8[]; };
+layout(set = 0, binding = 2, std430) readonly buffer WeightsVec { float w_vec[]; };
+layout(set = 0, binding = 3, std430) readonly buffer GraphBuf { uint graph[]; };
+layout(set = 0, binding = 4, std430) buffer VecsBuf { vec4 vecs[]; };
+layout(set = 0, binding = 5, std430) buffer HvV8 { uvec4 hv_v8[]; };
+layout(set = 0, binding = 6, std430) buffer MetaBuf { float nedo_meta[]; };
+layout(set = 0, binding = 7, std430) buffer PoolBuf { int pool[]; };
+
+shared float16_t smem_in[NEDO_B * STRIDE_IN];
+shared float16_t smem_a[NEDO_B * STRIDE_96];
+shared float16_t smem_w[16 * STRIDE_96];
+shared float smem_bias[NEDO_W];
+shared float smem_red_pk[8];
+shared vec2 smem_red_sf[8];
+shared float smem_rms;
+shared vec3 smem_step;
+
+float safe_tanh(float x) { return tanh(clamp(x, -20.0, 20.0)); }
+float soft_clip(float v) { return 10.0 * safe_tanh(v * 0.1); }
+float silu(float x) { return x / (1.0 + exp(-clamp(x, -80.0, 80.0))); }
+
+void unpack_to_smem_w(uint dst_off, uvec4 v) {
+    vec2 p0 = unpackHalf2x16(v.x);
+    vec2 p1 = unpackHalf2x16(v.y);
+    vec2 p2 = unpackHalf2x16(v.z);
+    vec2 p3 = unpackHalf2x16(v.w);
+    smem_w[dst_off + 0u] = float16_t(p0.x);
+    smem_w[dst_off + 1u] = float16_t(p0.y);
+    smem_w[dst_off + 2u] = float16_t(p1.x);
+    smem_w[dst_off + 3u] = float16_t(p1.y);
+    smem_w[dst_off + 4u] = float16_t(p2.x);
+    smem_w[dst_off + 5u] = float16_t(p2.y);
+    smem_w[dst_off + 6u] = float16_t(p3.x);
+    smem_w[dst_off + 7u] = float16_t(p3.y);
+}
+
+uvec4 pack_from_smem_a(uint src_off) {
+    return uvec4(
+        packHalf2x16(vec2(float(smem_a[src_off + 0u]), float(smem_a[src_off + 1u]))),
+        packHalf2x16(vec2(float(smem_a[src_off + 2u]), float(smem_a[src_off + 3u]))),
+        packHalf2x16(vec2(float(smem_a[src_off + 4u]), float(smem_a[src_off + 5u]))),
+        packHalf2x16(vec2(float(smem_a[src_off + 6u]), float(smem_a[src_off + 7u])))
+    );
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg_id = gl_SubgroupID;
+    uint sg_lane = gl_SubgroupInvocationID;
+    uint n_sg = gl_NumSubgroups;
+
+    uint wg_linear = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint v0 = wg_linear * NEDO_B;
+    uint n = params.n_verts;
+
+    // 1. Subgroup-accelerated global RMS finalization across n_parts <= 64.
+    float p_peak = 0.0;
+    float p_sq = 0.0;
+    float p_free = 0.0;
+    if (tid < params.n_parts) {
+        p_peak = nedo_meta[META_PEAK + tid];
+        p_sq = nedo_meta[META_SUMSQ + tid];
+        p_free = nedo_meta[META_FREE + tid];
+    }
+    float sg_pk = subgroupMax(p_peak);
+    if (sg_lane == 0u) { smem_red_pk[sg_id] = sg_pk; }
+    memoryBarrierShared();
+    barrier();
+    float g_peak = 0.0;
+    for (uint s = 0u; s < n_sg; s++) { g_peak = max(g_peak, smem_red_pk[s]); }
+    float ratio = (g_peak > 0.0) ? (p_peak / g_peak) : 0.0;
+    vec2 sg_sf = subgroupAdd(vec2(p_sq * ratio * ratio, p_free));
+    if (sg_lane == 0u) { smem_red_sf[sg_id] = sg_sf; }
+    memoryBarrierShared();
+    barrier();
+    if (tid == 0u) {
+        float sum_sq = 0.0;
+        float sum_free = 0.0;
+        for (uint s = 0u; s < n_sg; s++) {
+            sum_sq += smem_red_sf[s].x;
+            sum_free += smem_red_sf[s].y;
+        }
+        float denom = max(3.0 * sum_free, 1.0);
+        float ms = max(sum_sq / denom, NEDO_TINY);
+        smem_rms = max(g_peak * sqrt(ms), NEDO_TINY);
+        vec3 ls = vec3(
+            nedo_meta[META_LOG_SCALE],
+            nedo_meta[META_LOG_SCALE + 1u],
+            nedo_meta[META_LOG_SCALE + 2u]
+        );
+        smem_step = max(exp(ls), vec3(NEDO_TINY));
+    }
+    // Load W1 (16x96 = 192 uvec4s) + B1 (96 floats) concurrently before barrier!
+    if (tid < 192u) {
+        uint r = tid / NEDO_W8;
+        uint c8 = tid % NEDO_W8;
+        unpack_to_smem_w(r * STRIDE_96 + c8 * 8u, w_v8[OFF_W1_V8 + tid]);
+    }
+    if (tid < NEDO_W) {
+        smem_bias[tid] = w_vec[OFF_B1 + tid];
+    }
+    memoryBarrierShared();
+    barrier();
+
+    // 2. Build 16-padded input features for 64 vertices (first 64 threads).
+    if (tid < NEDO_B) {
+        float rms = smem_rms;
+        vec3 stp = smem_step;
+        uint v = v0 + tid;
+        uint base = tid * STRIDE_IN;
+        if (v < n) {
+            vec4 raw4 = vecs[n + v];
+            bool is_free = raw4.w > 0.5;
+            vec3 raw = raw4.xyz;
+            vec3 lg = is_free ? vecs[2u * n + v].xyz : vec3(0.0);
+            vec3 lu = is_free ? vecs[3u * n + v].xyz : vec3(0.0);
+            smem_in[base + 0u] = float16_t(soft_clip(raw.x / rms));
+            smem_in[base + 1u] = float16_t(soft_clip(raw.y / rms));
+            smem_in[base + 2u] = float16_t(soft_clip(raw.z / rms));
+            smem_in[base + 3u] = float16_t(soft_clip(lg.x / rms));
+            smem_in[base + 4u] = float16_t(soft_clip(lg.y / rms));
+            smem_in[base + 5u] = float16_t(soft_clip(lg.z / rms));
+            smem_in[base + 6u] = float16_t(soft_clip(lu.x / stp.x));
+            smem_in[base + 7u] = float16_t(soft_clip(lu.y / stp.y));
+            smem_in[base + 8u] = float16_t(soft_clip(lu.z / stp.z));
+        } else {
+            for (uint c = 0u; c < 9u; c++) { smem_in[base + c] = float16_t(0.0); }
+        }
+        for (uint c = 9u; c < 16u; c++) { smem_in[base + c] = float16_t(0.0); }
+    }
+    memoryBarrierShared();
+    barrier();
+
+    // Subgroup tile assignment:
+    //   n_sg == 4 (RDNA wave64): m_tile = sg_id (0..3), nt = 0..6 (6 tiles)
+    //   n_sg == 8 (wave32/warp32): m_tile = sg_id >> 1 (0..3), nt_start = (sg_id & 1)*3, nt_cnt = 3
+    uint m_tile = (n_sg >= 8u) ? (sg_id >> 1u) : sg_id;
+    uint nt_start = (n_sg >= 8u) ? ((sg_id & 1u) * 3u) : 0u;
+    uint nt_end = (n_sg >= 8u) ? (nt_start + 3u) : 6u;
+    uint row_in = m_tile * 16u * STRIDE_IN;
+    uint row_96 = m_tile * 16u * STRIDE_96;
+
+    // 3. input_encoder.0: Linear(16 -> 96) + B1 + SiLU -> smem_a (ZERO sg_tile!)
+    if (m_tile < 4u) {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA;
+        coopMatLoad(matA, smem_in, row_in, STRIDE_IN, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint nt = nt_start; nt < nt_end; nt++) {
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+            coopMatLoad(acc, smem_bias, nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+            coopMatLoad(matB, smem_w, nt * 16u, STRIDE_96, gl_CooperativeMatrixLayoutRowMajor);
+            acc = coopMatMulAdd(matA, matB, acc);
+            for (int i = 0; i < acc.length(); i++) {
+                acc[i] = silu(acc[i]);
+            }
+            coopMatStore(
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc),
+                smem_a, row_96 + nt * 16u, STRIDE_96, gl_CooperativeMatrixLayoutRowMajor
+            );
+        }
+    }
+    if (tid < NEDO_W) { smem_bias[tid] = w_vec[OFF_B2 + tid]; }
+    memoryBarrierShared();
+    barrier();
+
+    // 4. input_encoder.2: Linear(96 -> 96) + B2 (staged smem_w, 6 K-tiles) -> smem_a
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc2[6];
+    if (m_tile < 4u) {
+        for (uint nt = nt_start; nt < nt_end; nt++) {
+            coopMatLoad(acc2[nt - nt_start], smem_bias, nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+    for (uint kt = 0u; kt < 6u; kt++) {
+        if (tid < 192u) {
+            uint r = tid / NEDO_W8;
+            uint c8 = tid % NEDO_W8;
+            unpack_to_smem_w(r * STRIDE_96 + c8 * 8u, w_v8[OFF_W2_V8 + kt * 192u + tid]);
+        }
+        memoryBarrierShared();
+        barrier();
+        if (m_tile < 4u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA;
+            coopMatLoad(matA, smem_a, row_96 + kt * 16u, STRIDE_96, gl_CooperativeMatrixLayoutRowMajor);
+            for (uint nt = nt_start; nt < nt_end; nt++) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+                coopMatLoad(matB, smem_w, nt * 16u, STRIDE_96, gl_CooperativeMatrixLayoutRowMajor);
+                acc2[nt - nt_start] = coopMatMulAdd(matA, matB, acc2[nt - nt_start]);
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+    if (m_tile < 4u) {
+        for (uint nt = nt_start; nt < nt_end; nt++) {
+            coopMatStore(
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc2[nt - nt_start]),
+                smem_a, row_96 + nt * 16u, STRIDE_96, gl_CooperativeMatrixLayoutRowMajor
+            );
+        }
+    }
+    memoryBarrierShared();
+    barrier();
+
+    // Coalesced 128-bit store of H0 to hv_v8 (768 uvec4s across 256 threads = 3 stores/thread!)
+    for (uint p = tid; p < NEDO_B * NEDO_W8; p += 256u) {
+        uint vl = p / NEDO_W8;
+        uint c8 = p % NEDO_W8;
+        uint v = v0 + vl;
+        if (v < n) {
+            hv_v8[v * NEDO_W8 + c8] = pack_from_smem_a(vl * STRIDE_96 + c8 * 8u);
+        }
+    }
+
+    // 5. norm1 (4 threads per vertex via 2-step subgroupShuffleXor, 24 channels/thread, 100% coalesced 128-bit store!)
+    uint vl = tid >> 2u;
+    uint qid = tid & 3u;
+    uint v = v0 + vl;
+    if (v < n) {
+        uint base = vl * STRIDE_96;
+        uint c0 = qid * 24u;
+        float s = 0.0;
+        for (uint c = c0; c < c0 + 24u; c++) { s += float(smem_a[base + c]); }
+        s += subgroupShuffleXor(s, 1u);
+        s += subgroupShuffleXor(s, 2u);
+        float mean = s * (1.0 / 96.0);
+
+        float vsq = 0.0;
+        for (uint c = c0; c < c0 + 24u; c++) {
+            float d = float(smem_a[base + c]) - mean;
+            vsq += d * d;
+        }
+        vsq += subgroupShuffleXor(vsq, 1u);
+        vsq += subgroupShuffleXor(vsq, 2u);
+        float inv_std = inversesqrt(vsq * (1.0 / 96.0) + NEDO_LN_EPS);
+
+        uint v_off_v8 = params.v_off_f16 >> 3u;
+        uint dst_v8 = v_off_v8 + v * NEDO_W8 + qid * 3u;
+        for (uint g = 0u; g < 3u; g++) {
+            uint cg = c0 + g * 8u;
+            float r[8];
+            for (uint k = 0u; k < 8u; k++) {
+                float d = float(smem_a[base + cg + k]) - mean;
+                r[k] = d * inv_std * w_vec[OFF_N1_G + cg + k] + w_vec[OFF_N1_B + cg + k];
+            }
+            hv_v8[dst_v8 + g] = uvec4(
+                packHalf2x16(vec2(r[0], r[1])),
+                packHalf2x16(vec2(r[2], r[3])),
+                packHalf2x16(vec2(r[4], r[5])),
+                packHalf2x16(vec2(r[6], r[7]))
+            );
+        }
+    }
+}

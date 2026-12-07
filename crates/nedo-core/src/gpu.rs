@@ -20,6 +20,9 @@ pub enum NedoError {
 /// Hardware compute tier automatically chosen for the active GPU adapter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComputeTier {
+    /// Hardware WMMA / Tensor Cores (`VK_KHR_cooperative_matrix` 16×16×16 FP16→FP32)
+    /// + `f16` + `subgroups` with B=64 (or B=32) cooperative vertex tiles.
+    WmmaCoopMat,
     /// Native `f16` (`vec4<f16>` / RDNA 3.5 packed `v_pk_fma_f16`) + `subgroups`
     /// (`subgroupAdd`/`subgroupMax`) + B=32 cooperative tiles.
     F16Subgroup,
@@ -32,6 +35,7 @@ pub enum ComputeTier {
 impl ComputeTier {
     pub fn name(self) -> &'static str {
         match self {
+            Self::WmmaCoopMat => "wmma-16x16x16 (RDNA 3.5 / Tensor Core cooperative matrix)",
             Self::F16Subgroup => "f16+subgroup (RDNA 3.5 / modern GPU fast path)",
             Self::F16 => "f16 (packed half-precision fast path)",
             Self::PortableF32 => "f32 (portable fallback)",
@@ -39,11 +43,15 @@ impl ComputeTier {
     }
 
     pub fn uses_f16(self) -> bool {
-        matches!(self, Self::F16Subgroup | Self::F16)
+        matches!(self, Self::WmmaCoopMat | Self::F16Subgroup | Self::F16)
     }
 
     pub fn tile_verts(self) -> u32 {
-        if self.uses_f16() { 32 } else { 16 }
+        match self {
+            Self::WmmaCoopMat => 64,
+            Self::F16Subgroup | Self::F16 => 32,
+            Self::PortableF32 => 16,
+        }
     }
 }
 
@@ -56,6 +64,7 @@ pub struct NedoGpu {
     pub tier: ComputeTier,
     pub limits: wgpu::Limits,
     pub features: wgpu::Features,
+    pub coop_matrix_props: Vec<wgpu::CooperativeMatrixProperties>,
 }
 
 impl NedoGpu {
@@ -77,11 +86,39 @@ impl NedoGpu {
         let adapter_limits = adapter.limits();
 
         let force_f32 = std::env::var("NEDO_FORCE_F32").is_ok_and(|v| v == "1" || v == "true");
+        let force_f16 = std::env::var("NEDO_FORCE_F16").is_ok_and(|v| v == "1" || v == "true");
         let has_f16 = !force_f32 && avail.contains(wgpu::Features::SHADER_F16);
         let has_sub = !force_f32 && avail.contains(wgpu::Features::SUBGROUP);
+        let coop_matrix_props = if avail.contains(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX) {
+            adapter.cooperative_matrix_properties()
+        } else {
+            Vec::new()
+        };
+        let has_wmma_16 = !force_f32
+            && !force_f16
+            && has_f16
+            && has_sub
+            && avail.contains(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX)
+            && avail.contains(wgpu::Features::PASSTHROUGH_SHADERS)
+            && adapter_limits.max_compute_workgroup_storage_size >= 32_768
+            && coop_matrix_props.iter().any(|c| {
+                c.m_size == 16
+                    && c.n_size == 16
+                    && c.k_size == 16
+                    && c.ab_type == wgpu::CooperativeScalarType::F16
+                    && c.cr_type == wgpu::CooperativeScalarType::F32
+            });
 
         let mut req_features = wgpu::Features::empty();
-        let tier = if has_f16 && has_sub {
+        let mut exp_features = wgpu::ExperimentalFeatures::disabled();
+        let tier = if has_wmma_16 {
+            req_features |= wgpu::Features::SHADER_F16
+                | wgpu::Features::SUBGROUP
+                | wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX
+                | wgpu::Features::PASSTHROUGH_SHADERS;
+            exp_features = unsafe { wgpu::ExperimentalFeatures::enabled() };
+            ComputeTier::WmmaCoopMat
+        } else if has_f16 && has_sub {
             req_features |= wgpu::Features::SHADER_F16 | wgpu::Features::SUBGROUP;
             ComputeTier::F16Subgroup
         } else if has_f16 {
@@ -90,6 +127,9 @@ impl NedoGpu {
         } else {
             ComputeTier::PortableF32
         };
+        if avail.contains(wgpu::Features::TIMESTAMP_QUERY) {
+            req_features |= wgpu::Features::TIMESTAMP_QUERY;
+        }
 
         let req_limits = wgpu::Limits {
             max_compute_workgroup_storage_size: adapter_limits
@@ -106,7 +146,7 @@ impl NedoGpu {
             label: Some("nedo-strix"),
             required_features: req_features,
             required_limits: req_limits.clone(),
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            experimental_features: exp_features,
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::default(),
         }))
@@ -119,6 +159,7 @@ impl NedoGpu {
             tier,
             limits: req_limits,
             features: req_features,
+            coop_matrix_props,
         })
     }
 
@@ -127,7 +168,17 @@ impl NedoGpu {
         let features = device.features();
         let limits = device.limits();
         let force_f32 = std::env::var("NEDO_FORCE_F32").is_ok_and(|v| v == "1" || v == "true");
+        let force_f16 = std::env::var("NEDO_FORCE_F16").is_ok_and(|v| v == "1" || v == "true");
         let tier = if !force_f32
+            && !force_f16
+            && features.contains(wgpu::Features::SHADER_F16)
+            && features.contains(wgpu::Features::SUBGROUP)
+            && features.contains(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX)
+            && features.contains(wgpu::Features::PASSTHROUGH_SHADERS)
+            && limits.max_compute_workgroup_storage_size >= 32_768
+        {
+            ComputeTier::WmmaCoopMat
+        } else if !force_f32
             && features.contains(wgpu::Features::SHADER_F16)
             && features.contains(wgpu::Features::SUBGROUP)
         {
@@ -144,6 +195,7 @@ impl NedoGpu {
             tier,
             limits,
             features,
+            coop_matrix_props: Vec::new(),
         }
     }
 

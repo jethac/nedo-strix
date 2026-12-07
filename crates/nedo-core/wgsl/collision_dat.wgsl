@@ -62,8 +62,16 @@ struct HashLayout {
     off_attach: u32,
     off_vc_off: u32,
     off_vc_items: u32,
-    _pad0: u32,
-    _pad1: u32,
+    off_col_hash: u32,
+    off_col_buckets: u32,
+    col_hash_mask: u32,
+    col_bucket_cap: u32,
+    col_inv_cell_bits: u32,
+    off_edges: u32,
+    n_edges: u32,
+    off_ee_pairs: u32,
+    max_ee_pairs: u32,
+    _pad: u32,
 }
 
 const VT_GRAD_SCALE: f32 = 65536.0;
@@ -90,6 +98,13 @@ fn hash_cell(cx: i32, cy: i32, cz: i32) -> u32 {
     let hy = bitcast<u32>(cy) * 19349663u;
     let hz = bitcast<u32>(cz) * 83492791u;
     return (hx ^ hy ^ hz) & ccfg.hash_mask;
+}
+
+fn hash_col_cell(cx: i32, cy: i32, cz: i32) -> u32 {
+    let hx = bitcast<u32>(cx) * 73856093u;
+    let hy = bitcast<u32>(cy) * 19349663u;
+    let hz = bitcast<u32>(cz) * 83492791u;
+    return (hx ^ hy ^ hz) & hlay.col_hash_mask;
 }
 
 struct ClosestTri {
@@ -133,6 +148,53 @@ fn closest_on_tri(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>, c: vec3<f32>) -> Clo
     let w = vc * denom;
     let u = 1.0 - v - w;
     return ClosestTri(a * u + b * v + c * w, vec3<f32>(u, v, w));
+}
+
+struct ClosestSeg {
+    s: f32,
+    t: f32,
+    c1: vec3<f32>,
+    c2: vec3<f32>,
+}
+
+// Ericson 5.1.9 closest points between line segments (p1, q1) and (p2, q2).
+fn closest_seg_seg(p1: vec3<f32>, q1: vec3<f32>, p2: vec3<f32>, q2: vec3<f32>) -> ClosestSeg {
+    let d1 = q1 - p1;
+    let d2 = q2 - p2;
+    let r = p1 - p2;
+    let a = dot(d1, d1);
+    let e = dot(d2, d2);
+    let f = dot(d2, r);
+    var s = 0.0;
+    var t = 0.0;
+    if (a <= 1.0e-12 && e <= 1.0e-12) {
+        return ClosestSeg(0.0, 0.0, p1, p2);
+    }
+    if (a <= 1.0e-12) {
+        t = clamp(f / e, 0.0, 1.0);
+    } else {
+        let c = dot(d1, r);
+        if (e <= 1.0e-12) {
+            s = clamp(-c / a, 0.0, 1.0);
+        } else {
+            let b = dot(d1, d2);
+            let denom = a * e - b * b;
+            if (denom > 1.0e-12) {
+                s = clamp((b * f - c * e) / denom, 0.0, 1.0);
+            } else {
+                s = 0.0;
+            }
+            t = (b * s + f) / e;
+            if (t < 0.0) {
+                t = 0.0;
+                s = clamp(-c / a, 0.0, 1.0);
+            } else if (t > 1.0) {
+                t = 1.0;
+                s = clamp((b - c) / a, 0.0, 1.0);
+            }
+        }
+    }
+    return ClosestSeg(s, t, p1 + d1 * s, p2 + d2 * t);
 }
 
 fn c_friction_grad(slip: vec3<f32>, normal: vec3<f32>, load: f32, eps: f32) -> vec3<f32> {
@@ -286,6 +348,9 @@ fn hash_clear(
     if (i == 0u) {
         atomicStore(&hash_buf[hlay.off_pairs], 0u);
         atomicStore(&hash_buf[hlay.off_pairs + 1u], 0u);
+        if (hlay.max_ee_pairs > 0u) {
+            atomicStore(&hash_buf[hlay.off_ee_pairs], 0u);
+        }
     }
     if (i < ccfg.n_verts) {
         atomicStore(&hash_buf[hlay.off_dat + i], 0x3f800000u); // 1.0f
@@ -361,6 +426,143 @@ fn detect_vt_pairs(
             }
         }
     }
+}
+
+// ---------- Spatial-Hash Clear (counts only) + Insert & Detect Cloth Edge-Edge (EE) ----------
+
+@compute @workgroup_size(64)
+fn hash_clear_counts(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let i = lin_id(gid, nwg);
+    if (i <= ccfg.hash_mask) {
+        atomicStore(&hash_buf[i], 0u);
+    }
+}
+
+@compute @workgroup_size(64)
+fn hash_insert_cloth_edges(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let ei = lin_id(gid, nwg);
+    if (ei >= hlay.n_edges || ccfg.self_contact == 0u || hlay.max_ee_pairs == 0u) { return; }
+    let e = cloth_tris[hlay.off_edges + ei];
+    let n = ccfg.n_verts;
+    let a = state_buf[n + e.x].xyz; // xref
+    let b = state_buf[n + e.y].xyz;
+    let pad = vec3<f32>(ccfg.query_radius);
+    let lo = min(a, b) - pad;
+    let hi = max(a, b) + pad;
+    let cmin = vec3<i32>(floor(lo * ccfg.inv_cell));
+    let cmax = min(vec3<i32>(floor(hi * ccfg.inv_cell)), cmin + vec3<i32>(3));
+    for (var cx = cmin.x; cx <= cmax.x; cx++) {
+        for (var cy = cmin.y; cy <= cmax.y; cy++) {
+            for (var cz = cmin.z; cz <= cmax.z; cz++) {
+                let h = hash_cell(cx, cy, cz);
+                let slot = atomicAdd(&hash_buf[h], 1u);
+                if (slot < ccfg.bucket_cap) {
+                    atomicStore(&hash_buf[hlay.off_buckets + h * ccfg.bucket_cap + slot], ei);
+                }
+            }
+        }
+    }
+}
+
+@compute @workgroup_size(64)
+fn detect_ee_pairs(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let e0 = lin_id(gid, nwg);
+    if (e0 >= hlay.n_edges || ccfg.self_contact == 0u || hlay.max_ee_pairs == 0u) { return; }
+    let n = ccfg.n_verts;
+    let ed0 = cloth_tris[hlay.off_edges + e0];
+    let p0 = state_buf[n + ed0.x].xyz;
+    let q0 = state_buf[n + ed0.y].xyz;
+    let lo0 = min(p0, q0);
+    let hi0 = max(p0, q0);
+    let cmin = vec3<i32>(floor(lo0 * ccfg.inv_cell));
+    let cmax = min(vec3<i32>(floor(hi0 * ccfg.inv_cell)), cmin + vec3<i32>(3));
+    let rq2 = ccfg.query_radius * ccfg.query_radius;
+
+    for (var cx = cmin.x; cx <= cmax.x; cx++) {
+        for (var cy = cmin.y; cy <= cmax.y; cy++) {
+            for (var cz = cmin.z; cz <= cmax.z; cz++) {
+                let h = hash_cell(cx, cy, cz);
+                let cnt = min(atomicLoad(&hash_buf[h]), ccfg.bucket_cap);
+                let base = hlay.off_buckets + h * ccfg.bucket_cap;
+                for (var s = 0u; s < cnt; s++) {
+                    let e1 = atomicLoad(&hash_buf[base + s]);
+                    if (e1 <= e0) { continue; }
+                    let ed1 = cloth_tris[hlay.off_edges + e1];
+                    if (ed0.x == ed1.x || ed0.x == ed1.y || ed0.y == ed1.x || ed0.y == ed1.y) { continue; }
+                    let p1 = state_buf[n + ed1.x].xyz;
+                    let q1 = state_buf[n + ed1.y].xyz;
+                    let lo1 = min(p1, q1);
+                    let hi1 = max(p1, q1);
+                    let gap = max(max(lo1 - hi0, lo0 - hi1), vec3<f32>(0.0));
+                    if (dot(gap, gap) > rq2) { continue; }
+                    let cs = closest_seg_seg(p0, q0, p1, q1);
+                    // Only strict interior edge-edge crossings (endpoints are handled by VT).
+                    if (cs.s <= 0.01 || cs.s >= 0.99 || cs.t <= 0.01 || cs.t >= 0.99) { continue; }
+                    let dv = cs.c1 - cs.c2;
+                    if (dot(dv, dv) > rq2) { continue; }
+                    // Canonical cell deduplication: emit only from the cell containing cs.c1.
+                    let c_canon = vec3<i32>(floor(cs.c1 * ccfg.inv_cell));
+                    if (c_canon.x != cx || c_canon.y != cy || c_canon.z != cz) { continue; }
+                    let pid = atomicAdd(&hash_buf[hlay.off_ee_pairs], 1u);
+                    if (pid < hlay.max_ee_pairs) {
+                        atomicStore(&hash_buf[hlay.off_ee_pairs + 1u + pid * 2u], e0);
+                        atomicStore(&hash_buf[hlay.off_ee_pairs + 1u + pid * 2u + 1u], e1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+@compute @workgroup_size(64)
+fn eval_ee_contact_grad(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let pid = lin_id(gid, nwg);
+    if (ccfg.self_contact == 0u || ccfg.cloth_k <= 0.0 || hlay.max_ee_pairs == 0u) { return; }
+    let total = min(atomicLoad(&hash_buf[hlay.off_ee_pairs]), hlay.max_ee_pairs);
+    if (pid >= total) { return; }
+
+    let e0 = atomicLoad(&hash_buf[hlay.off_ee_pairs + 1u + pid * 2u]);
+    let e1 = atomicLoad(&hash_buf[hlay.off_ee_pairs + 1u + pid * 2u + 1u]);
+    let ed0 = cloth_tris[hlay.off_edges + e0];
+    let ed1 = cloth_tris[hlay.off_edges + e1];
+
+    let xp0 = pos[ed0.x].xyz;
+    let xq0 = pos[ed0.y].xyz;
+    let xp1 = pos[ed1.x].xyz;
+    let xq1 = pos[ed1.y].xyz;
+    let cs = closest_seg_seg(xp0, xq0, xp1, xq1);
+    let dv = cs.c1 - cs.c2;
+    let d = length(dv);
+    let r = 2.0 * ccfg.cloth_radius;
+    if (d >= r || d <= 1.0e-7) { return; }
+
+    let nrm = dv / d;
+    let pen = r - d;
+    let load = ccfg.cloth_k * (pen / max(r, 1.0e-6)) * pen;
+    var gv = -load * nrm;
+    if (ccfg.cloth_mu > 0.0) {
+        let p0_prev = (1.0 - cs.s) * state_buf[ed0.x].xyz + cs.s * state_buf[ed0.y].xyz;
+        let p1_prev = (1.0 - cs.t) * state_buf[ed1.x].xyz + cs.t * state_buf[ed1.y].xyz;
+        let slip = (cs.c1 - p0_prev) - (cs.c2 - p1_prev);
+        gv = gv + c_friction_grad(slip, nrm, ccfg.cloth_mu * load, ccfg.friction_eps_h);
+    }
+
+    scatter_vt_grad(ed0.x, (1.0 - cs.s) * gv);
+    scatter_vt_grad(ed0.y, cs.s * gv);
+    scatter_vt_grad(ed1.x, -(1.0 - cs.t) * gv);
+    scatter_vt_grad(ed1.y, -cs.t * gv);
 }
 
 // ---------- VT Cloth Self-Contact Repulsion + Friction Gradient ----------
@@ -441,7 +643,94 @@ fn apply_vt_contact_grad(
     vecs[i] = vec4<f32>(vecs[i].xyz + g, vecs[i].w);
 }
 
-// ---------- Body Collider Contact Gradient (per cloth vertex) ----------
+// ---------- Body Collider Spatial Hash + Contact Gradient (per cloth vertex) ----------
+
+@compute @workgroup_size(64)
+fn col_hash_clear(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let i = lin_id(gid, nwg);
+    if (hlay.col_hash_mask == 0u || i > hlay.col_hash_mask) { return; }
+    atomicStore(&hash_buf[hlay.off_col_hash + i], 0u);
+}
+
+@compute @workgroup_size(64)
+fn col_hash_insert(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let ti = lin_id(gid, nwg);
+    if (hlay.col_hash_mask == 0u || ti >= ccfg.n_col_tris) { return; }
+    let tri = col_data[hlay.off_col_tris + ti];
+    let a = col_data[bitcast<u32>(tri.x)].xyz;
+    let b = col_data[bitcast<u32>(tri.y)].xyz;
+    let c = col_data[bitcast<u32>(tri.z)].xyz;
+    // Tight AABB padding (contact radius + 8 mm recovery margin) keeps cell occupancy low (~2-4 cells/tri).
+    let pad = vec3<f32>(ccfg.body_radius + 0.008);
+    let lo = min(a, min(b, c)) - pad;
+    let hi = max(a, max(b, c)) + pad;
+    let inv_c = bitcast<f32>(hlay.col_inv_cell_bits);
+    let cmin = vec3<i32>(floor(lo * inv_c));
+    let cmax = min(vec3<i32>(floor(hi * inv_c)), cmin + vec3<i32>(12));
+    for (var cx = cmin.x; cx <= cmax.x; cx++) {
+        for (var cy = cmin.y; cy <= cmax.y; cy++) {
+            for (var cz = cmin.z; cz <= cmax.z; cz++) {
+                let h = hash_col_cell(cx, cy, cz);
+                let slot = atomicAdd(&hash_buf[hlay.off_col_hash + h], 1u);
+                if (slot < hlay.col_bucket_cap) {
+                    atomicStore(&hash_buf[hlay.off_col_buckets + h * hlay.col_bucket_cap + slot], ti);
+                }
+            }
+        }
+    }
+}
+
+struct ColSlot {
+    cid: u32,
+    hit: u32,
+    best_d2: f32,
+    best_dv: vec3<f32>,
+    best_face_sum: vec3<f32>,
+    best_p: vec3<f32>,
+    best_pt: vec3<f32>,
+}
+
+fn empty_col_slot() -> ColSlot {
+    return ColSlot(0xffffffffu, 0u, 1.0e30, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+}
+
+fn update_col_slot(
+    slot: ColSlot,
+    cid: u32,
+    d2: f32,
+    dv: vec3<f32>,
+    face: vec3<f32>,
+    p: vec3<f32>,
+    pt: vec3<f32>,
+) -> ColSlot {
+    var out = slot;
+    let eps2 = max(out.best_d2 * 1.0e-5, 1.0e-9);
+    if (out.hit == 0u || d2 < out.best_d2 - eps2) {
+        out.cid = cid;
+        out.hit = 1u;
+        out.best_d2 = d2;
+        out.best_dv = dv;
+        out.best_face_sum = face;
+        out.best_p = p;
+        out.best_pt = pt;
+    } else if (d2 <= out.best_d2 + eps2) {
+        // Shared edge/vertex tie: Baerentzen-Aanaes pseudonormal sum.
+        out.best_face_sum = out.best_face_sum + face;
+        if (d2 < out.best_d2) {
+            out.best_d2 = d2;
+            out.best_dv = dv;
+            out.best_p = p;
+            out.best_pt = pt;
+        }
+    }
+    return out;
+}
 
 @compute @workgroup_size(64)
 fn eval_body_contact_grad(
@@ -454,51 +743,97 @@ fn eval_body_contact_grad(
     let x = pos[i].xyz;
     let xt = state_buf[i].xyz;
     let r = ccfg.body_radius;
-    let r2 = r * r;
+    // Search slightly beyond r (matches col_hash_insert pad = r + 0.008) so vertices swept
+    // inside a moving collider recover without false cross-limb interior hits.
+    let search_r = r + 0.008;
+    let search_r2 = search_r * search_r;
 
-    var best_d = 1.0e30;
-    var best_n = vec3<f32>(0.0, 1.0, 0.0);
-    var best_p = vec3<f32>(0.0);
-    var best_pt = vec3<f32>(0.0);
-    var hit = false;
+    // Track up to 3 distinct overlapping collider solids independently so CSG union
+    // (e.g. mannequin torso + neck + arm) uses exact Baerentzen-Aanaes SDF per solid.
+    var slots = array<ColSlot, 3>(empty_col_slot(), empty_col_slot(), empty_col_slot());
 
-    for (var ti = 0u; ti < ccfg.n_col_tris; ti++) {
+    let use_hash = hlay.col_hash_mask != 0u;
+    var count = ccfg.n_col_tris;
+    var bucket_base = 0u;
+    if (use_hash) {
+        let inv_c = bitcast<f32>(hlay.col_inv_cell_bits);
+        let cell = vec3<i32>(floor(x * inv_c));
+        let h = hash_col_cell(cell.x, cell.y, cell.z);
+        count = min(atomicLoad(&hash_buf[hlay.off_col_hash + h]), hlay.col_bucket_cap);
+        bucket_base = hlay.off_col_buckets + h * hlay.col_bucket_cap;
+    }
+
+    for (var s = 0u; s < count; s++) {
+        let ti = select(s, atomicLoad(&hash_buf[bucket_base + s]), use_hash);
         let tri = col_data[hlay.off_col_tris + ti];
         let ia = bitcast<u32>(tri.x);
         let ib = bitcast<u32>(tri.y);
         let ic = bitcast<u32>(tri.z);
+        let cid = bitcast<u32>(tri.w);
         let a = col_data[ia].xyz;
         let b = col_data[ib].xyz;
         let c = col_data[ic].xyz;
-        let lo = min(a, min(b, c)) - vec3<f32>(r);
-        let hi = max(a, max(b, c)) + vec3<f32>(r);
+        let lo = min(a, min(b, c)) - vec3<f32>(search_r);
+        let hi = max(a, max(b, c)) + vec3<f32>(search_r);
         if (any(x < lo) || any(x > hi)) { continue; }
         let ct = closest_on_tri(x, a, b, c);
         let dv = x - ct.p;
         let d2 = dot(dv, dv);
-        if (d2 >= r2) { continue; }
-        let d = sqrt(d2);
-        let face = normalize(cross(b - a, c - a));
-        var nrm = face;
-        if (d > 1.0e-9) {
-            nrm = dv / d;
-            if (dot(nrm, face) < 0.0) { nrm = -nrm; }
-        }
-        let sd = dot(nrm, dv);
-        if (sd < best_d) {
-            best_d = sd;
-            best_n = nrm;
-            best_p = ct.p;
-            let pa = col_data[hlay.off_col_prev + ia].xyz;
-            let pb = col_data[hlay.off_col_prev + ib].xyz;
-            let pc = col_data[hlay.off_col_prev + ic].xyz;
-            best_pt = pa * ct.bary.x + pb * ct.bary.y + pc * ct.bary.z;
-            hit = true;
+        if (d2 >= search_r2) { continue; }
+        let face_raw = cross(b - a, c - a);
+        let flen = length(face_raw);
+        if (flen <= 1.0e-12) { continue; }
+        let face = face_raw / flen;
+        let pa = col_data[hlay.off_col_prev + ia].xyz;
+        let pb = col_data[hlay.off_col_prev + ib].xyz;
+        let pc = col_data[hlay.off_col_prev + ic].xyz;
+        let pt = pa * ct.bary.x + pb * ct.bary.y + pc * ct.bary.z;
+
+        if (slots[0].hit == 0u || slots[0].cid == cid) {
+            slots[0] = update_col_slot(slots[0], cid, d2, dv, face, ct.p, pt);
+        } else if (slots[1].hit == 0u || slots[1].cid == cid) {
+            slots[1] = update_col_slot(slots[1], cid, d2, dv, face, ct.p, pt);
+        } else if (slots[2].hit == 0u || slots[2].cid == cid) {
+            slots[2] = update_col_slot(slots[2], cid, d2, dv, face, ct.p, pt);
+        } else {
+            // More than 3 solids in one cell: evict farthest slot if this hit is closer
+            var far_k = 0u;
+            if (slots[1].best_d2 > slots[far_k].best_d2) { far_k = 1u; }
+            if (slots[2].best_d2 > slots[far_k].best_d2) { far_k = 2u; }
+            if (d2 < slots[far_k].best_d2) {
+                slots[far_k] = update_col_slot(empty_col_slot(), cid, d2, dv, face, ct.p, pt);
+            }
         }
     }
 
-    if (hit && best_d < r) {
-        let pen = r - best_d;
+    // Exact CSG union across solids: pick minimum signed distance sd across active slots.
+    var best_sd = 1.0e30;
+    var best_n = vec3<f32>(0.0, 1.0, 0.0);
+    var best_p = vec3<f32>(0.0);
+    var best_pt = vec3<f32>(0.0);
+    var any_hit = false;
+
+    for (var k = 0u; k < 3u; k++) {
+        let sl = slots[k];
+        if (sl.hit == 0u) { continue; }
+        let d = sqrt(sl.best_d2);
+        let plen = length(sl.best_face_sum);
+        let pseudo_n = select(vec3<f32>(0.0, 1.0, 0.0), sl.best_face_sum / plen, plen > 1.0e-12);
+        let inside = dot(sl.best_dv, pseudo_n) < 0.0;
+        if (!inside && d >= r) { continue; }
+        let sd = select(d, -d, inside);
+        if (!any_hit || sd < best_sd) {
+            best_sd = sd;
+            best_n = select(pseudo_n, select(sl.best_dv / d, -sl.best_dv / d, inside), d > 1.0e-7);
+            best_p = sl.best_p;
+            best_pt = sl.best_pt;
+            any_hit = true;
+        }
+    }
+
+    if (!any_hit || best_sd >= r) { return; }
+    let pen = min(r - best_sd, 0.03);
+    if (pen > 0.0) {
         // C^1 contact barrier + linear floor so thin body shells resist fast approach
         let load = ccfg.body_k * pen * (0.5 + pen / max(r, 1.0e-6));
         let rel_disp = (x - xt) - (best_p - best_pt);
@@ -569,6 +904,126 @@ fn dat_vt_pass(
 }
 
 @compute @workgroup_size(64)
+fn dat_ee_pass(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let pid = lin_id(gid, nwg);
+    if (ccfg.enable_dat == 0u || hlay.max_ee_pairs == 0u) { return; }
+    let total = min(atomicLoad(&hash_buf[hlay.off_ee_pairs]), hlay.max_ee_pairs);
+    if (pid >= total) { return; }
+    let n = ccfg.n_verts;
+    let e0 = atomicLoad(&hash_buf[hlay.off_ee_pairs + 1u + pid * 2u]);
+    let e1 = atomicLoad(&hash_buf[hlay.off_ee_pairs + 1u + pid * 2u + 1u]);
+    let ed0 = cloth_tris[hlay.off_edges + e0];
+    let ed1 = cloth_tris[hlay.off_edges + e1];
+
+    let p0 = state_buf[n + ed0.x].xyz;
+    let q0 = state_buf[n + ed0.y].xyz;
+    let p1 = state_buf[n + ed1.x].xyz;
+    let q1 = state_buf[n + ed1.y].xyz;
+    let cs = closest_seg_seg(p0, q0, p1, q1);
+    let dv = cs.c1 - cs.c2;
+    let d = length(dv);
+    if (d <= 1.0e-6) { return; }
+    let nrm = dv / d;
+
+    let dx_p0 = state_buf[4u * n + ed0.x].xyz;
+    let dx_q0 = state_buf[4u * n + ed0.y].xyz;
+    let dx_p1 = state_buf[4u * n + ed1.x].xyz;
+    let dx_q1 = state_buf[4u * n + ed1.y].xyz;
+
+    let move_0 = max(0.0, max(-dot(nrm, dx_p0), -dot(nrm, dx_q0)));
+    let move_1 = max(0.0, max(dot(nrm, dx_p1), dot(nrm, dx_q1)));
+    let denom = move_0 + move_1;
+    if (denom <= 1.0e-12) { return; }
+
+    let ratio = clamp(move_0 / denom, 0.05, 0.95);
+    let allow_0 = ccfg.dat_gamma * d * ratio;
+    let allow_1 = ccfg.dat_gamma * d * (1.0 - ratio);
+
+    let mp0 = -dot(nrm, dx_p0);
+    if (mp0 > allow_0) { push_dat_t(ed0.x, allow_0 / mp0); }
+    let mq0 = -dot(nrm, dx_q0);
+    if (mq0 > allow_0) { push_dat_t(ed0.y, allow_0 / mq0); }
+    let mp1 = dot(nrm, dx_p1);
+    if (mp1 > allow_1) { push_dat_t(ed1.x, allow_1 / mp1); }
+    let mq1 = dot(nrm, dx_q1);
+    if (mq1 > allow_1) { push_dat_t(ed1.y, allow_1 / mq1); }
+}
+
+struct DatColAcc {
+    s0: ColSlot,
+    s1: ColSlot,
+    s2: ColSlot,
+}
+
+fn empty_dat_acc() -> DatColAcc {
+    return DatColAcc(empty_col_slot(), empty_col_slot(), empty_col_slot());
+}
+
+fn test_dat_col_tri(
+    i: u32,
+    ti: u32,
+    xr: vec3<f32>,
+    dx: vec3<f32>,
+    rq: f32,
+    acc_in: DatColAcc,
+) -> DatColAcc {
+    var acc = acc_in;
+    let tri = col_data[hlay.off_col_tris + ti];
+    let cid = bitcast<u32>(tri.w);
+    let a = col_data[bitcast<u32>(tri.x)].xyz;
+    let b = col_data[bitcast<u32>(tri.y)].xyz;
+    let c = col_data[bitcast<u32>(tri.z)].xyz;
+    let lo = min(a, min(b, c)) - vec3<f32>(rq);
+    let hi = max(a, max(b, c)) + vec3<f32>(rq);
+    if (any(xr < lo) || any(xr > hi)) { return acc; }
+    let ct = closest_on_tri(xr, a, b, c);
+    let dv = xr - ct.p;
+    let d2 = dot(dv, dv);
+    if (d2 >= rq * rq) { return acc; }
+    let face_raw = cross(b - a, c - a);
+    let flen = length(face_raw);
+    if (flen <= 1.0e-12) { return acc; }
+    let face = face_raw / flen;
+
+    if (acc.s0.hit == 0u || acc.s0.cid == cid) {
+        acc.s0 = update_col_slot(acc.s0, cid, d2, dv, face, ct.p, vec3<f32>(0.0));
+    } else if (acc.s1.hit == 0u || acc.s1.cid == cid) {
+        acc.s1 = update_col_slot(acc.s1, cid, d2, dv, face, ct.p, vec3<f32>(0.0));
+    } else if (acc.s2.hit == 0u || acc.s2.cid == cid) {
+        acc.s2 = update_col_slot(acc.s2, cid, d2, dv, face, ct.p, vec3<f32>(0.0));
+    }
+
+    let d = sqrt(d2);
+    if (d > 1.0e-6 && dot(dv, face) > 0.0) {
+        let nrm = dv / d;
+        let approach = -dot(nrm, dx);
+        let clearance = max(d - 0.5 * ccfg.body_radius, 0.0);
+        let allow = ccfg.dat_gamma * clearance;
+        if (approach > allow) {
+            push_dat_t(i, allow / approach);
+        }
+    }
+    return acc;
+}
+
+fn dat_block_interior_slot(i: u32, sl: ColSlot, dx: vec3<f32>) {
+    if (sl.hit == 0u) { return; }
+    let plen = length(sl.best_face_sum);
+    if (plen > 1.0e-12) {
+        let pseudo_n = sl.best_face_sum / plen;
+        if (dot(sl.best_dv, pseudo_n) < 0.0) {
+            let inward = -dot(pseudo_n, dx);
+            if (inward > 0.0) {
+                push_dat_t(i, 0.0);
+            }
+        }
+    }
+}
+
+@compute @workgroup_size(64)
 fn dat_col_pass(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(num_workgroups) nwg: vec3<u32>,
@@ -582,35 +1037,49 @@ fn dat_col_pass(
     if (dx_len <= 1.0e-12) { return; }
     let rq = ccfg.body_radius + dx_len + 0.005;
 
-    for (var ti = 0u; ti < ccfg.n_col_tris; ti++) {
-        let tri = col_data[hlay.off_col_tris + ti];
-        let a = col_data[bitcast<u32>(tri.x)].xyz;
-        let b = col_data[bitcast<u32>(tri.y)].xyz;
-        let c = col_data[bitcast<u32>(tri.z)].xyz;
-        let lo = min(a, min(b, c)) - vec3<f32>(rq);
-        let hi = max(a, max(b, c)) + vec3<f32>(rq);
-        if (any(xr < lo) || any(xr > hi)) { continue; }
-        let ct = closest_on_tri(xr, a, b, c);
-        let dv = xr - ct.p;
-        let d = length(dv);
-        if (d <= 1.0e-6) { continue; }
-        let face = normalize(cross(b - a, c - a));
-        var nrm = dv / d;
-        if (dot(nrm, face) < 0.0) {
-            // Already on interior side: block any further inward motion along -face
-            let inward = -dot(face, dx);
-            if (inward > 0.0) {
-                push_dat_t(i, 0.0);
-            }
-            continue;
+    var acc = empty_dat_acc();
+
+    if (hlay.col_hash_mask == 0u) {
+        for (var ti = 0u; ti < ccfg.n_col_tris; ti++) {
+            acc = test_dat_col_tri(i, ti, xr, dx, rq, acc);
         }
-        let approach = -dot(nrm, dx);
-        let clearance = max(d - 0.5 * ccfg.body_radius, 0.0);
-        let allow = ccfg.dat_gamma * clearance;
-        if (approach > allow) {
-            push_dat_t(i, allow / approach);
+    } else {
+        let inv_c = bitcast<f32>(hlay.col_inv_cell_bits);
+        let base_pad = ccfg.body_radius + 0.008;
+        if (rq <= base_pad) {
+            let cell = vec3<i32>(floor(xr * inv_c));
+            let h = hash_col_cell(cell.x, cell.y, cell.z);
+            let cnt = min(atomicLoad(&hash_buf[hlay.off_col_hash + h]), hlay.col_bucket_cap);
+            let base = hlay.off_col_buckets + h * hlay.col_bucket_cap;
+            for (var s = 0u; s < cnt; s++) {
+                let ti = atomicLoad(&hash_buf[base + s]);
+                acc = test_dat_col_tri(i, ti, xr, dx, rq, acc);
+            }
+        } else {
+            let extra = vec3<f32>(rq - base_pad);
+            let c0 = vec3<i32>(floor(xr * inv_c));
+            let cmin = max(vec3<i32>(floor((xr - extra) * inv_c)), c0 - vec3<i32>(1));
+            let cmax = min(vec3<i32>(floor((xr + extra) * inv_c)), c0 + vec3<i32>(1));
+            for (var cx = cmin.x; cx <= cmax.x; cx++) {
+                for (var cy = cmin.y; cy <= cmax.y; cy++) {
+                    for (var cz = cmin.z; cz <= cmax.z; cz++) {
+                        let h = hash_col_cell(cx, cy, cz);
+                        let cnt = min(atomicLoad(&hash_buf[hlay.off_col_hash + h]), hlay.col_bucket_cap);
+                        let base = hlay.off_col_buckets + h * hlay.col_bucket_cap;
+                        for (var s = 0u; s < cnt; s++) {
+                            let ti = atomicLoad(&hash_buf[base + s]);
+                            acc = test_dat_col_tri(i, ti, xr, dx, rq, acc);
+                        }
+                    }
+                }
+            }
         }
     }
+
+    // Apply interior inward-motion block independently per collider solid using its true closest pseudonormal.
+    dat_block_interior_slot(i, acc.s0, dx);
+    dat_block_interior_slot(i, acc.s1, dx);
+    dat_block_interior_slot(i, acc.s2, dx);
 }
 
 @compute @workgroup_size(64)

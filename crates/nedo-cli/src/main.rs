@@ -32,6 +32,8 @@ enum Cmd {
         #[arg(long, default_value_t = true)]
         couture: bool,
     },
+    /// Profile per-kernel GPU hardware timestamps on 45.4K tris and 150K verts.
+    Profile,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -499,12 +501,78 @@ fn main() {
                 gpu.limits.max_compute_workgroup_storage_size,
                 gpu.limits.max_storage_buffer_binding_size / (1024 * 1024),
             );
+            println!("CoopMat  : {} configs", gpu.coop_matrix_props.len());
+            for c in &gpu.coop_matrix_props {
+                println!(
+                    "           {}x{}x{} ab={:?} cr={:?} sat={}",
+                    c.m_size, c.n_size, c.k_size, c.ab_type, c.cr_type, c.saturating_accumulation
+                );
+            }
         }
         Cmd::Parity => run_parity(gpu),
         Cmd::Bench { steps, couture } => {
             run_parity(gpu.clone());
             println!();
             run_bench(gpu, steps, couture);
+        }
+        Cmd::Profile => {
+            let cloth = ClothMaterial::isotropic(25.0, 15.0, 5e-4, 0.25);
+            for &(label, nx, ny, iters, sc) in &[
+                ("45.4K tris (SC+DAT, 5 it)", 152usize, 152usize, 5u32, true),
+                ("45.4K tris (SC+DAT, 10 it)", 152, 152, 10, true),
+                ("Couture 150K verts (10 it)", 388, 388, 10, false),
+            ] {
+                let prob = grid_sheet(nx, ny, 1.5, 1.5, 1.5, true, false, cloth);
+                let cfg = SimConfig {
+                    dt: 1.0 / 300.0,
+                    iterations: iters,
+                    self_contact: sc,
+                    enable_dat: sc,
+                    ..SimConfig::default()
+                };
+                let mut s = NedoSolver::new(gpu.clone(), &prob, cfg).expect("init");
+                s.step_many(10);
+                s.gpu.sync();
+                let mut acc = nedo_core::StepProfile::default();
+                let n_s = 5;
+                for _ in 0..n_s {
+                    let p = s.profile_step().expect("profile");
+                    acc.detect_ms += p.detect_ms;
+                    acc.eval_elem_ms += p.eval_elem_ms;
+                    acc.extra_grad_ms += p.extra_grad_ms;
+                    acc.reduce_ms += p.reduce_ms;
+                    acc.encode_ms += p.encode_ms;
+                    acc.update_ms += p.update_ms;
+                    acc.scale_ms += p.scale_ms;
+                    acc.propose_accept_ms += p.propose_accept_ms;
+                    acc.dat_ms += p.dat_ms;
+                    acc.total_ms += p.total_ms;
+                }
+                let d = n_s as f64;
+                println!(
+                    "=== GPU Profile: {label} (avg {n_s} steps, total={:.3} ms) ===",
+                    acc.total_ms / d
+                );
+                for (k, v) in [
+                    ("update (GNN+MLP+dir)", acc.update_ms / d),
+                    ("encode (in+LN)", acc.encode_ms / d),
+                    ("eval_elem (phys)", acc.eval_elem_ms / d),
+                    ("extra_grad (VT/cons)", acc.extra_grad_ms / d),
+                    ("dat (truncation)", acc.dat_ms / d),
+                    ("detect (spatial hash)", acc.detect_ms / d),
+                    ("reduce (RMS)", acc.reduce_ms / d),
+                    ("propose+accept", acc.propose_accept_ms / d),
+                    ("scale (controller)", acc.scale_ms / d),
+                ] {
+                    println!(
+                        "  {:<22}: {:6.3} ms ({:5.1}%)",
+                        k,
+                        v,
+                        100.0 * v / (acc.total_ms / d).max(1e-9)
+                    );
+                }
+                println!();
+            }
         }
     }
 }

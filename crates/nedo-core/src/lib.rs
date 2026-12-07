@@ -13,4 +13,4 @@ pub use mesh::{
     ClothMaterial, ColliderMesh, CompliantAttachment, InitMode, Problem, SeamSample, SimConfig,
     Spring, TetMaterial, Topology, lumped_cloth_masses,
 };
-pub use solver::{NedoSolver, StepStats};
+pub use solver::{NedoSolver, StepProfile, StepStats};

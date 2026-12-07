@@ -1,0 +1,463 @@
+#version 460 core
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// WMMA v3 Stage 3: Graph Block + Fused Chunked MLP + Direction Head (B = 64, local_size_x = 256).
+// Key RDNA 3.5 / Blackwell optimizations over v2:
+// - K_STEP = 32 weight slabs (32x96 = 384 uvec4s across 256 threads): 100% thread utilization + HALF the barriers!
+// - Zero-ALU bitcast unpack (uint16BitsToHalf) for 128-bit coalesced weight & activation loads
+// - Optional FP16 WMMA accumulators (-DWMMA_ACC_F16) halving VGPR pressure for higher CU wave occupancy
+// - Fast Padé-tanh GELU (exact to <3e-4, zero exp/erf chains)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define NEDO_B 64u
+#define NEDO_W 96u
+#define NEDO_W8 12u
+#define NEDO_POOL_BUCKETS 16u
+#define STRIDE_96 96u
+
+#ifdef WMMA_ACC_F16
+#define ACC_T float16_t
+#else
+#define ACC_T float
+#endif
+
+const float NEDO_LN_EPS = 1.0e-5;
+
+const uint OFF_WP_V8 = 1344u;    // 10752 / 8
+const uint OFF_W3_V8 = 2496u;    // 19968 / 8 (row stride = 48 uvec4)
+const uint OFF_W4_V8 = 7104u;    // 56832 / 8
+const uint OFF_WD1_V8 = 11712u;  // 93696 / 8
+const uint OFF_WD2_V8 = 12864u;  // 102912 / 8 (row stride = 2 uvec4)
+
+const uint OFF_BP = 384u;
+const uint OFF_N2_G = 480u;
+const uint OFF_N2_B = 576u;
+const uint OFF_B3 = 672u;
+const uint OFF_B4 = 1056u;
+const uint OFF_OUT_G = 1152u;
+const uint OFF_OUT_B = 1248u;
+const uint OFF_BD1 = 1344u;
+const uint OFF_BD2 = 1440u;
+
+layout(set = 0, binding = 0, std140) uniform NedoParams {
+    uint n_verts;
+    uint n_parts;
+    uint v_off_f16;
+    uint graph_nbr_off;
+    float pool_scale;
+    float initial_log_scale;
+    float max_log_scale;
+    uint _pad;
+} params;
+
+layout(set = 0, binding = 1, std430) readonly buffer WeightsV8 { uvec4 w_v8[]; };
+layout(set = 0, binding = 2, std430) readonly buffer WeightsVec { float w_vec[]; };
+layout(set = 0, binding = 3, std430) readonly buffer GraphBuf { uint graph[]; };
+layout(set = 0, binding = 4, std430) buffer VecsBuf { vec4 vecs[]; };
+layout(set = 0, binding = 5, std430) buffer HvV8 { uvec4 hv_v8[]; };
+layout(set = 0, binding = 6, std430) buffer MetaBuf { float nedo_meta[]; };
+layout(set = 0, binding = 7, std430) buffer PoolBuf { int pool[]; };
+
+// Total LDS = 12 + 12 + 6 + 0.375 = 30.375 KiB (< 32 KiB -> 2 concurrent B=64 workgroups per RDNA 3.5 CU!)
+// smem_h is reused as the chunked MLP & direction-head scratch buffer once residual H is loaded into acc[].
+shared float16_t smem_a[NEDO_B * STRIDE_96];
+shared float16_t smem_h[NEDO_B * STRIDE_96];
+shared float16_t smem_w[32 * STRIDE_96];
+shared ACC_T smem_bias[NEDO_W];
+
+float silu(float x) {
+    return x / (1.0 + exp(-clamp(x, -80.0, 80.0)));
+}
+
+float gelu(float x) {
+    // Fast tanh-based GELU (matches exact erf GELU to < 2e-4, ~3x fewer instructions)
+    float u = clamp(0.79788456 * (x + 0.044715 * x * x * x), -20.0, 20.0);
+    return 0.5 * x * (1.0 + tanh(u));
+}
+
+void unpack_to_smem_w(uint dst_off, uvec4 v) {
+    smem_w[dst_off + 0u] = uint16BitsToHalf(uint16_t(v.x & 0xffffu));
+    smem_w[dst_off + 1u] = uint16BitsToHalf(uint16_t(v.x >> 16u));
+    smem_w[dst_off + 2u] = uint16BitsToHalf(uint16_t(v.y & 0xffffu));
+    smem_w[dst_off + 3u] = uint16BitsToHalf(uint16_t(v.y >> 16u));
+    smem_w[dst_off + 4u] = uint16BitsToHalf(uint16_t(v.z & 0xffffu));
+    smem_w[dst_off + 5u] = uint16BitsToHalf(uint16_t(v.z >> 16u));
+    smem_w[dst_off + 6u] = uint16BitsToHalf(uint16_t(v.w & 0xffffu));
+    smem_w[dst_off + 7u] = uint16BitsToHalf(uint16_t(v.w >> 16u));
+}
+
+void load_w_slab32(uint tid, uint base_v8) {
+    // 32 rows x 12 uvec4s = 384 uvec4s across 256 threads (1 or 2 coalesced loads/thread)
+    for (uint i = tid; i < 384u; i += 256u) {
+        uint r = i / NEDO_W8;
+        uint c8 = i % NEDO_W8;
+        unpack_to_smem_w(r * STRIDE_96 + c8 * 8u, w_v8[base_v8 + i]);
+    }
+}
+
+void load_w3_slab32(uint tid, uint kt32_row, uint q_v8) {
+    for (uint i = tid; i < 384u; i += 256u) {
+        uint r = i / NEDO_W8;
+        uint c8 = i % NEDO_W8;
+        uint idx = OFF_W3_V8 + (kt32_row + r) * 48u + q_v8 + c8;
+        unpack_to_smem_w(r * STRIDE_96 + c8 * 8u, w_v8[idx]);
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg_id = gl_SubgroupID;
+    uint n_sg = gl_NumSubgroups;
+
+    uint wg_linear = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint v0 = wg_linear * NEDO_B;
+    uint n = params.n_verts;
+    uint v_off_v8 = params.v_off_f16 >> 3u;
+    uint nbr_off = params.graph_nbr_off;
+
+    // 1. Coalesced 128-bit 1-ring neighbor mean of V -> smem_a, and load residual H0 -> smem_h.
+    for (uint p = tid; p < NEDO_B * NEDO_W8; p += 256u) {
+        uint vl = p / NEDO_W8;
+        uint c8 = p % NEDO_W8;
+        uint dst = vl * STRIDE_96 + c8 * 8u;
+        uint v = v0 + vl;
+        if (v < n) {
+            uvec4 hv = hv_v8[v * NEDO_W8 + c8];
+            smem_h[dst + 0u] = uint16BitsToHalf(uint16_t(hv.x & 0xffffu));
+            smem_h[dst + 1u] = uint16BitsToHalf(uint16_t(hv.x >> 16u));
+            smem_h[dst + 2u] = uint16BitsToHalf(uint16_t(hv.y & 0xffffu));
+            smem_h[dst + 3u] = uint16BitsToHalf(uint16_t(hv.y >> 16u));
+            smem_h[dst + 4u] = uint16BitsToHalf(uint16_t(hv.z & 0xffffu));
+            smem_h[dst + 5u] = uint16BitsToHalf(uint16_t(hv.z >> 16u));
+            smem_h[dst + 6u] = uint16BitsToHalf(uint16_t(hv.w & 0xffffu));
+            smem_h[dst + 7u] = uint16BitsToHalf(uint16_t(hv.w >> 16u));
+
+            uint s0 = graph[v];
+            uint s1 = graph[v + 1u];
+            float inv_deg = 1.0 / float(max(s1 - s0, 1u));
+            vec4 a0 = vec4(0.0);
+            vec4 a1 = vec4(0.0);
+            for (uint e = s0; e < s1; e++) {
+                uint nb = graph[nbr_off + e];
+                uvec4 nv = hv_v8[v_off_v8 + nb * NEDO_W8 + c8];
+                a0 += vec4(unpackHalf2x16(nv.x), unpackHalf2x16(nv.y));
+                a1 += vec4(unpackHalf2x16(nv.z), unpackHalf2x16(nv.w));
+            }
+            a0 *= inv_deg;
+            a1 *= inv_deg;
+            smem_a[dst + 0u] = float16_t(a0.x); smem_a[dst + 1u] = float16_t(a0.y);
+            smem_a[dst + 2u] = float16_t(a0.z); smem_a[dst + 3u] = float16_t(a0.w);
+            smem_a[dst + 4u] = float16_t(a1.x); smem_a[dst + 5u] = float16_t(a1.y);
+            smem_a[dst + 6u] = float16_t(a1.z); smem_a[dst + 7u] = float16_t(a1.w);
+        } else {
+            for (uint k = 0u; k < 8u; k++) {
+                smem_h[dst + k] = float16_t(0.0);
+                smem_a[dst + k] = float16_t(0.0);
+            }
+        }
+    }
+    if (tid < NEDO_W) { smem_bias[tid] = ACC_T(w_vec[OFF_BP + tid]); }
+    memoryBarrierShared();
+    barrier();
+
+    uint m_tile = (n_sg >= 8u) ? (sg_id >> 1u) : sg_id;
+    uint nt_start = (n_sg >= 8u) ? ((sg_id & 1u) * 3u) : 0u;
+    uint nt_end = (n_sg >= 8u) ? (nt_start + 3u) : 6u;
+    uint row_96 = m_tile * 16u * STRIDE_96;
+
+    // 2. Graph projection W_p (96 -> 96) + b_p + residual H0 -> smem_h (3 K_STEP=32 slabs!)
+    coopmat<ACC_T, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[6];
+    if (m_tile < 4u) {
+        for (uint nt = nt_start; nt < nt_end; nt++) {
+            coopmat<ACC_T, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> b_tile;
+            coopMatLoad(b_tile, smem_bias, nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> h_tile;
+            coopMatLoad(h_tile, smem_h, row_96 + nt * 16u, STRIDE_96, gl_CooperativeMatrixLayoutRowMajor);
+            acc[nt - nt_start] = b_tile + coopmat<ACC_T, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(h_tile);
+        }
+    }
+    for (uint ks = 0u; ks < 3u; ks++) {
+        load_w_slab32(tid, OFF_WP_V8 + ks * 384u);
+        memoryBarrierShared();
+        barrier();
+        if (m_tile < 4u) {
+            for (uint sub = 0u; sub < 2u; sub++) {
+                uint kt = ks * 2u + sub;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA;
+                coopMatLoad(matA, smem_a, row_96 + kt * 16u, STRIDE_96, gl_CooperativeMatrixLayoutRowMajor);
+                uint w_off = sub * 16u * STRIDE_96;
+                for (uint nt = nt_start; nt < nt_end; nt++) {
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+                    coopMatLoad(matB, smem_w, w_off + nt * 16u, STRIDE_96, gl_CooperativeMatrixLayoutRowMajor);
+                    acc[nt - nt_start] = coopMatMulAdd(matA, matB, acc[nt - nt_start]);
+                }
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+    if (m_tile < 4u) {
+        for (uint nt = nt_start; nt < nt_end; nt++) {
+            coopMatStore(
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc[nt - nt_start]),
+                smem_h, row_96 + nt * 16u, STRIDE_96, gl_CooperativeMatrixLayoutRowMajor
+            );
+        }
+    }
+    memoryBarrierShared();
+    barrier();
+
+    // 3. norm2 (4 threads per vertex via subgroupShuffleXor): smem_h -> smem_a
+    uint vl_ln = tid >> 2u;
+    uint qid_ln = tid & 3u;
+    uint c0_ln = qid_ln * 24u;
+    {
+        uint row_base = vl_ln * STRIDE_96;
+        float s = 0.0;
+        for (uint c = c0_ln; c < c0_ln + 24u; c++) { s += float(smem_h[row_base + c]); }
+        s += subgroupShuffleXor(s, 1u);
+        s += subgroupShuffleXor(s, 2u);
+        float mean = s * (1.0 / 96.0);
+        float vsq = 0.0;
+        for (uint c = c0_ln; c < c0_ln + 24u; c++) {
+            float d = float(smem_h[row_base + c]) - mean;
+            vsq += d * d;
+        }
+        vsq += subgroupShuffleXor(vsq, 1u);
+        vsq += subgroupShuffleXor(vsq, 2u);
+        float inv_std = inversesqrt(vsq * (1.0 / 96.0) + NEDO_LN_EPS);
+        for (uint c = c0_ln; c < c0_ln + 24u; c++) {
+            float d = float(smem_h[row_base + c]) - mean;
+            smem_a[row_base + c] = float16_t(d * inv_std * w_vec[OFF_N2_G + c] + w_vec[OFF_N2_B + c]);
+        }
+    }
+    if (tid < NEDO_W) { smem_bias[tid] = ACC_T(w_vec[OFF_B4 + tid]); }
+    memoryBarrierShared();
+    barrier();
+
+    // 4. Chunked fused MLP: 4 chunks of 96 (96 -> 384 GELU -> 96) + b4 + residual smem_h -> smem_h
+    if (m_tile < 4u) {
+        for (uint nt = nt_start; nt < nt_end; nt++) {
+            coopmat<ACC_T, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> b4_tile;
+            coopMatLoad(b4_tile, smem_bias, nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> h_tile;
+            coopMatLoad(h_tile, smem_h, row_96 + nt * 16u, STRIDE_96, gl_CooperativeMatrixLayoutRowMajor);
+            acc[nt - nt_start] = b4_tile + coopmat<ACC_T, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(h_tile);
+        }
+    }
+    for (uint q = 0u; q < 4u; q++) {
+        uint q_col = q * NEDO_W;
+        if (tid < NEDO_W) { smem_bias[tid] = ACC_T(w_vec[OFF_B3 + q_col + tid]); }
+        memoryBarrierShared();
+        barrier();
+
+        coopmat<ACC_T, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mid_acc[6];
+        if (m_tile < 4u) {
+            for (uint nt = nt_start; nt < nt_end; nt++) {
+                coopMatLoad(mid_acc[nt - nt_start], smem_bias, nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+            }
+        }
+        uint q_v8 = q * NEDO_W8;
+        for (uint ks = 0u; ks < 3u; ks++) {
+            load_w3_slab32(tid, ks * 32u, q_v8);
+            memoryBarrierShared();
+            barrier();
+            if (m_tile < 4u) {
+                for (uint sub = 0u; sub < 2u; sub++) {
+                    uint kt = ks * 2u + sub;
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA;
+                    coopMatLoad(matA, smem_a, row_96 + kt * 16u, STRIDE_96, gl_CooperativeMatrixLayoutRowMajor);
+                    uint w_off = sub * 16u * STRIDE_96;
+                    for (uint nt = nt_start; nt < nt_end; nt++) {
+                        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+                        coopMatLoad(matB, smem_w, w_off + nt * 16u, STRIDE_96, gl_CooperativeMatrixLayoutRowMajor);
+                        mid_acc[nt - nt_start] = coopMatMulAdd(matA, matB, mid_acc[nt - nt_start]);
+                    }
+                }
+            }
+            memoryBarrierShared();
+            barrier();
+        }
+        if (m_tile < 4u) {
+            for (uint nt = nt_start; nt < nt_end; nt++) {
+                for (int i = 0; i < mid_acc[nt - nt_start].length(); i++) {
+                    mid_acc[nt - nt_start][i] = ACC_T(gelu(float(mid_acc[nt - nt_start][i])));
+                }
+                coopMatStore(
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(mid_acc[nt - nt_start]),
+                    smem_h, row_96 + nt * 16u, STRIDE_96, gl_CooperativeMatrixLayoutRowMajor
+                );
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+
+        uint w4_q_v8 = OFF_W4_V8 + q * 1152u;
+        for (uint ks = 0u; ks < 3u; ks++) {
+            load_w_slab32(tid, w4_q_v8 + ks * 384u);
+            memoryBarrierShared();
+            barrier();
+            if (m_tile < 4u) {
+                for (uint sub = 0u; sub < 2u; sub++) {
+                    uint kt = ks * 2u + sub;
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA;
+                    coopMatLoad(matA, smem_h, row_96 + kt * 16u, STRIDE_96, gl_CooperativeMatrixLayoutRowMajor);
+                    uint w_off = sub * 16u * STRIDE_96;
+                    for (uint nt = nt_start; nt < nt_end; nt++) {
+                        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+                        coopMatLoad(matB, smem_w, w_off + nt * 16u, STRIDE_96, gl_CooperativeMatrixLayoutRowMajor);
+                        acc[nt - nt_start] = coopMatMulAdd(matA, matB, acc[nt - nt_start]);
+                    }
+                }
+            }
+            memoryBarrierShared();
+            barrier();
+        }
+    }
+    if (m_tile < 4u) {
+        for (uint nt = nt_start; nt < nt_end; nt++) {
+            coopMatStore(
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc[nt - nt_start]),
+                smem_h, row_96 + nt * 16u, STRIDE_96, gl_CooperativeMatrixLayoutRowMajor
+            );
+        }
+    }
+    memoryBarrierShared();
+    barrier();
+
+    // 5. output_norm (4 threads per vertex): smem_h -> smem_a
+    {
+        uint row_base = vl_ln * STRIDE_96;
+        float s = 0.0;
+        for (uint c = c0_ln; c < c0_ln + 24u; c++) { s += float(smem_h[row_base + c]); }
+        s += subgroupShuffleXor(s, 1u);
+        s += subgroupShuffleXor(s, 2u);
+        float mean = s * (1.0 / 96.0);
+        float vsq = 0.0;
+        for (uint c = c0_ln; c < c0_ln + 24u; c++) {
+            float d = float(smem_h[row_base + c]) - mean;
+            vsq += d * d;
+        }
+        vsq += subgroupShuffleXor(vsq, 1u);
+        vsq += subgroupShuffleXor(vsq, 2u);
+        float inv_std = inversesqrt(vsq * (1.0 / 96.0) + NEDO_LN_EPS);
+        for (uint c = c0_ln; c < c0_ln + 24u; c++) {
+            float d = float(smem_h[row_base + c]) - mean;
+            smem_a[row_base + c] = float16_t(d * inv_std * w_vec[OFF_OUT_G + c] + w_vec[OFF_OUT_B + c]);
+        }
+    }
+    if (tid < NEDO_W) { smem_bias[tid] = ACC_T(w_vec[OFF_BD1 + tid]); }
+    memoryBarrierShared();
+    barrier();
+
+    if (tid < NEDO_W) {
+        float pool_sum = 0.0;
+        uint valid = (v0 < n) ? min(NEDO_B, n - v0) : 0u;
+        for (uint vl = 0u; vl < valid; vl++) {
+            pool_sum += float(smem_a[vl * STRIDE_96 + tid]);
+        }
+        uint bucket = wg_linear & (NEDO_POOL_BUCKETS - 1u);
+        int q_pool = int(round(clamp(pool_sum, -1024.0, 1024.0) * params.pool_scale));
+        atomicAdd(pool[bucket * NEDO_W + tid], q_pool);
+    }
+
+    // 6. direction_head.0 (96 -> 96 + b_d1 + SiLU) -> smem_mid (3 K_STEP=32 slabs!)
+    if (m_tile < 4u) {
+        for (uint nt = nt_start; nt < nt_end; nt++) {
+            coopMatLoad(acc[nt - nt_start], smem_bias, nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+    for (uint ks = 0u; ks < 3u; ks++) {
+        load_w_slab32(tid, OFF_WD1_V8 + ks * 384u);
+        memoryBarrierShared();
+        barrier();
+        if (m_tile < 4u) {
+            for (uint sub = 0u; sub < 2u; sub++) {
+                uint kt = ks * 2u + sub;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA;
+                coopMatLoad(matA, smem_a, row_96 + kt * 16u, STRIDE_96, gl_CooperativeMatrixLayoutRowMajor);
+                uint w_off = sub * 16u * STRIDE_96;
+                for (uint nt = nt_start; nt < nt_end; nt++) {
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+                    coopMatLoad(matB, smem_w, w_off + nt * 16u, STRIDE_96, gl_CooperativeMatrixLayoutRowMajor);
+                    acc[nt - nt_start] = coopMatMulAdd(matA, matB, acc[nt - nt_start]);
+                }
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+    if (m_tile < 4u) {
+        for (uint nt = nt_start; nt < nt_end; nt++) {
+            for (int i = 0; i < acc[nt - nt_start].length(); i++) {
+                acc[nt - nt_start][i] = ACC_T(silu(float(acc[nt - nt_start][i])));
+            }
+            coopMatStore(
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc[nt - nt_start]),
+                smem_h, row_96 + nt * 16u, STRIDE_96, gl_CooperativeMatrixLayoutRowMajor
+            );
+        }
+    }
+    // Load entire W_d2 (96x16 = 192 uvec4s) into smem_w (3.0 KiB) + BD2 into smem_bias!
+    if (tid < 192u) {
+        uint r = tid >> 1u;
+        uint c8 = tid & 1u;
+        uvec4 w = w_v8[OFF_WD2_V8 + tid];
+        uint dst = r * 16u + c8 * 8u;
+        smem_w[dst + 0u] = uint16BitsToHalf(uint16_t(w.x & 0xffffu));
+        smem_w[dst + 1u] = uint16BitsToHalf(uint16_t(w.x >> 16u));
+        smem_w[dst + 2u] = uint16BitsToHalf(uint16_t(w.y & 0xffffu));
+        smem_w[dst + 3u] = uint16BitsToHalf(uint16_t(w.y >> 16u));
+        smem_w[dst + 4u] = uint16BitsToHalf(uint16_t(w.z & 0xffffu));
+        smem_w[dst + 5u] = uint16BitsToHalf(uint16_t(w.z >> 16u));
+        smem_w[dst + 6u] = uint16BitsToHalf(uint16_t(w.w & 0xffffu));
+        smem_w[dst + 7u] = uint16BitsToHalf(uint16_t(w.w >> 16u));
+    }
+    if (tid < 16u) {
+        smem_bias[tid] = ACC_T((tid < 3u) ? w_vec[OFF_BD2 + tid] : 0.0);
+    }
+    memoryBarrierShared();
+    barrier();
+
+    // 7. direction_head.2 (96 -> 16 + b_d2 + tanh) -> smem_a[64x16] -> vecs[4*N + v]
+    if (m_tile < 4u && nt_start == 0u) {
+        coopmat<ACC_T, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> d2_acc;
+        coopMatLoad(d2_acc, smem_bias, 0u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint kt = 0u; kt < 6u; kt++) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA;
+            coopMatLoad(matA, smem_h, row_96 + kt * 16u, STRIDE_96, gl_CooperativeMatrixLayoutRowMajor);
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+            coopMatLoad(matB, smem_w, kt * 16u * 16u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            d2_acc = coopMatMulAdd(matA, matB, d2_acc);
+        }
+        for (int i = 0; i < d2_acc.length(); i++) {
+            d2_acc[i] = ACC_T(tanh(clamp(float(d2_acc[i]), -20.0, 20.0)));
+        }
+        coopMatStore(
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(d2_acc),
+            smem_a, m_tile * 16u * 16u, 16u, gl_CooperativeMatrixLayoutRowMajor
+        );
+    }
+    memoryBarrierShared();
+    barrier();
+
+    if (tid < NEDO_B) {
+        uint v = v0 + tid;
+        if (v < n) {
+            uint r_off = tid * 16u;
+            vecs[4u * n + v] = vec4(
+                float(smem_a[r_off + 0u]),
+                float(smem_a[r_off + 1u]),
+                float(smem_a[r_off + 2u]),
+                0.0
+            );
+        }
+    }
+}

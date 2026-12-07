@@ -384,3 +384,155 @@ fn two_layer_cloth_sphere_contact_and_dat() {
         .fold(f32::INFINITY, f32::min);
     assert!(min_r > 0.195, "cloth penetrated 0.20m sphere: min_r={min_r}");
 }
+
+#[test]
+fn pressure_inflates_pinned_membrane() {
+    let gpu = NedoGpu::new_headless().expect("GPU adapter");
+    let (nx, ny) = (9usize, 9usize);
+    let mut prob = build_grid(nx, ny, 0.30, 0.30, 0.20, 0.0);
+    // Pin the entire perimeter and turn gravity off so only normal pressure inflates the sheet.
+    for j in 0..ny {
+        for i in 0..nx {
+            if i == 0 || j == 0 || i + 1 == nx || j + 1 == ny {
+                prob.pinned[j * nx + i] = true;
+            }
+        }
+    }
+    // Triangles in build_grid lie in the XY plane with normal +Z: positive pressure inflates +Z.
+    prob.pressure = vec![80.0; prob.tris.len()];
+    let cfg = SimConfig {
+        dt: 1.0 / 240.0,
+        iterations: 12,
+        gravity: [0.0, 0.0, 0.0],
+        damping_rate: 4.0,
+        self_contact: false,
+        enable_dat: false,
+        ..Default::default()
+    };
+    let mut solver = NedoSolver::new(gpu, &prob, cfg).expect("solver");
+    solver.step_many(100);
+    let st = solver.read_stats().expect("stats");
+    assert_eq!(st.nonfinite, 0);
+    let pos = solver.read_positions().expect("pos");
+    let center = pos[(ny / 2) * nx + (nx / 2)];
+    assert!(
+        center[2] > 0.015,
+        "pressure failed to inflate membrane center along +Z: z={:.4}m",
+        center[2]
+    );
+}
+
+#[test]
+fn dynamic_hashed_sphere_pushes_cloth() {
+    let gpu = NedoGpu::new_headless().expect("GPU adapter");
+    let (nx, ny) = (13usize, 13usize);
+    // Vertical sheet centered at (0, 0, 0) in the XY plane
+    let mut prob = build_grid(nx, ny, 0.40, 0.40, 0.20, 0.0);
+    prob.pinned[0] = true;
+    prob.pinned[nx - 1] = true;
+    prob.pinned[(ny - 1) * nx] = true;
+    prob.pinned[(ny - 1) * nx + (nx - 1)] = true;
+    let base_sphere = build_sphere(0.10, 12, 20); // 480 tris -> exercises GPU collider spatial hash
+    let mut sphere = base_sphere.clone();
+    let mut cz = -0.13f64; // front of sphere starts at z = -0.03 < cloth z = 0.0
+    for p in &mut sphere.positions {
+        p[2] += cz;
+    }
+    sphere.prev_positions = sphere.positions.clone();
+    prob.colliders.push(sphere);
+
+    let cfg = SimConfig {
+        dt: 1.0 / 240.0,
+        iterations: 10,
+        gravity: [0.0, 0.0, 0.0],
+        damping_rate: 3.0,
+        self_contact: false,
+        enable_dat: true,
+        ..Default::default()
+    };
+    let mut solver = NedoSolver::new(gpu, &prob, cfg).expect("solver");
+    for _ in 0..80 {
+        cz += 0.0012; // advance +0.096 m -> front reaches z = +0.066 m
+        let moved: Vec<[f64; 3]> = base_sphere
+            .positions
+            .iter()
+            .map(|p| [p[0], p[1], p[2] + cz])
+            .collect();
+        solver.update_collider_positions(&moved).expect("update collider");
+        solver.step_many(1);
+    }
+    let st = solver.read_stats().expect("stats");
+    assert_eq!(st.nonfinite, 0);
+    let pos = solver.read_positions().expect("pos");
+    let center = pos[(ny / 2) * nx + (nx / 2)];
+    let expected_front = cz + 0.10;
+    assert!(
+        (center[2] as f64) > expected_front - 0.010,
+        "moving sphere penetrated cloth: center_z={:.4}m, sphere_front={:.4}m",
+        center[2],
+        expected_front
+    );
+}
+
+#[test]
+fn edge_edge_crossing_ribbons_do_not_pass_through() {
+    let gpu = NedoGpu::new_headless().expect("GPU adapter");
+    // Two orthogonal 8cm x 1cm single-quad ribbons crossing at (0, y, 0):
+    // Ribbon A pinned at y = 0.10 along X; Ribbon B free at y = 0.115 along Z.
+    // Every vertex of B is 4 cm away from A (> query_radius = 1.6 cm), so ONLY EE contact can catch them!
+    let mut prob = Problem::default();
+    // Ribbon A (pinned, along X): verts 0..4
+    let ha = 0.04;
+    let wa = 0.005;
+    prob.positions.extend([
+        [-ha, 0.10, -wa],
+        [ha, 0.10, -wa],
+        [-ha, 0.10, wa],
+        [ha, 0.10, wa],
+    ]);
+    prob.uv.extend([[0.0, 0.0], [2.0 * ha, 0.0], [0.0, 2.0 * wa], [2.0 * ha, 2.0 * wa]]);
+    prob.pinned.extend([true, true, true, true]);
+    prob.tris.extend([[0, 2, 1], [1, 2, 3]]);
+    prob.tri_material.extend([0, 0]);
+
+    // Ribbon B (free, along Z, starts 1.5 cm above Ribbon A): verts 4..8
+    prob.positions.extend([
+        [-wa, 0.115, -ha],
+        [wa, 0.115, -ha],
+        [-wa, 0.115, ha],
+        [wa, 0.115, ha],
+    ]);
+    prob.uv.extend([[0.0, 0.0], [2.0 * wa, 0.0], [0.0, 2.0 * ha], [2.0 * wa, 2.0 * ha]]);
+    prob.pinned.extend([false, false, false, false]);
+    prob.tris.extend([[4, 6, 5], [5, 6, 7]]);
+    prob.tri_material.extend([0, 0]);
+
+    let n = prob.positions.len();
+    prob.velocities = vec![[0.0; 3]; n];
+    prob.masses = lumped_cloth_masses(n, &prob.tris, &prob.uv, 0.2);
+    prob.materials = vec![ClothMaterial::isotropic(80.0, 40.0, 5e-3, 0.2)];
+
+    let cfg = SimConfig {
+        dt: 1.0 / 300.0,
+        iterations: 12,
+        damping_rate: 4.0,
+        self_contact: true,
+        enable_dat: true,
+        query_radius: 0.016,
+        cloth_contact_radius: 0.003,
+        cloth_contact_stiffness: 2000.0,
+        ..Default::default()
+    };
+    let mut solver = NedoSolver::new(gpu, &prob, cfg).expect("solver");
+    solver.step_many(120); // 0.4s freefall would drop 0.78m without EE contact!
+    let st = solver.read_stats().expect("stats");
+    assert_eq!(st.nonfinite, 0);
+    assert!(st.ee_pairs > 0, "expected active EE crossing pairs (vt={}, ee={})", st.vt_pairs, st.ee_pairs);
+    let pos = solver.read_positions().expect("pos");
+    let mean_b_y: f32 = pos[4..8].iter().map(|p| p[1]).sum::<f32>() / 4.0;
+    assert!(
+        mean_b_y > 0.098,
+        "free crossing ribbon passed through pinned ribbon: mean_b_y={mean_b_y:.4}m (ee_pairs={})",
+        st.ee_pairs
+    );
+}

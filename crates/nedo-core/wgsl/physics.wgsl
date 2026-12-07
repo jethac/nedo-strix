@@ -209,12 +209,19 @@ fn membrane_grad(t: TriData, corner: u32) -> vec3<f32> {
     }
 
     let area = t.params.x;
+    var g = -area * (p0 * (dm.x + dm.z) + p1 * (dm.y + dm.w));
     if (corner == 1u) {
-        return area * (p0 * dm.x + p1 * dm.y);
+        g = area * (p0 * dm.x + p1 * dm.y);
     } else if (corner == 2u) {
-        return area * (p0 * dm.z + p1 * dm.w);
+        g = area * (p0 * dm.z + p1 * dm.w);
     }
-    return -area * (p0 * (dm.x + dm.z) + p1 * (dm.y + dm.w));
+    // Optional normal pressure load (Pa) stored as f32 bits in t.idx.w:
+    // Force per corner = (pressure / 6) * (e1 x e2); gradient = -force.
+    let press = bitcast<f32>(t.idx.w);
+    if (press != 0.0) {
+        g = g - (press * (1.0 / 6.0)) * cross(e1, e2);
+    }
+    return g;
 }
 
 // Discrete dihedral hinge bending gradient (Bridson / Tamstorf-Grinspun).
@@ -227,20 +234,22 @@ fn hinge_grad(hg: HingeData, slot: u32) -> vec3<f32> {
     let xq = pos[hg.idx.w].xyz;
 
     let e = xq - xp;
-    let elen = length(e);
-    if (elen < 1.0e-7) { return vec3<f32>(0.0); }
+    let e_sq = dot(e, e);
+    if (e_sq < 1.0e-14) { return vec3<f32>(0.0); }
     let n1 = cross(xp - xo0, xq - xo0);
     let n2 = cross(xq - xo1, xp - xo1);
     let l1_sq = dot(n1, n1);
     let l2_sq = dot(n2, n2);
     if (l1_sq < 1.0e-14 || l2_sq < 1.0e-14) { return vec3<f32>(0.0); }
-    let l1 = sqrt(l1_sq);
-    let l2 = sqrt(l2_sq);
-    let u1 = n1 / l1;
-    let u2 = n2 / l2;
+    let inv_e = inverseSqrt(e_sq);
+    let inv_l1 = inverseSqrt(l1_sq);
+    let inv_l2 = inverseSqrt(l2_sq);
+    let elen = e_sq * inv_e;
+    let u1 = n1 * inv_l1;
+    let u2 = n2 * inv_l2;
     let cos_t = clamp(dot(u1, u2), -1.0, 1.0);
     // Positive theta when o0, o1 fold toward +u1/+u2, matching dtheta/dxo0 = +(elen/l1_sq)*n1.
-    let sin_t = dot(cross(u2, u1), e / elen);
+    let sin_t = dot(cross(u2, u1), e * inv_e);
     let theta = atan2(sin_t, cos_t);
 
     let len0 = hg.params.y;
@@ -252,33 +261,35 @@ fn hinge_grad(hg: HingeData, slot: u32) -> vec3<f32> {
         let xtp = state_buf[hg.idx.z].xyz;
         let xtq = state_buf[hg.idx.w].xyz;
         let et = xtq - xtp;
-        let etlen = length(et);
+        let et_sq = dot(et, et);
         let nt1 = cross(xtp - xto0, xtq - xto0);
         let nt2 = cross(xtq - xto1, xtp - xto1);
-        let lt1 = length(nt1);
-        let lt2 = length(nt2);
-        if (etlen > 1.0e-7 && lt1 > 1.0e-7 && lt2 > 1.0e-7) {
-            let ut1 = nt1 / lt1;
-            let ut2 = nt2 / lt2;
-            let th_prev = atan2(dot(cross(ut2, ut1), et / etlen), clamp(dot(ut1, ut2), -1.0, 1.0));
+        let lt1_sq = dot(nt1, nt1);
+        let lt2_sq = dot(nt2, nt2);
+        if (et_sq > 1.0e-14 && lt1_sq > 1.0e-14 && lt2_sq > 1.0e-14) {
+            let ut1 = nt1 * inverseSqrt(lt1_sq);
+            let ut2 = nt2 * inverseSqrt(lt2_sq);
+            let th_prev = atan2(dot(cross(ut2, ut1), et * inverseSqrt(et_sq)), clamp(dot(ut1, ut2), -1.0, 1.0));
             coeff = coeff + kappa_b * len0 * (theta - th_prev) * pcfg.inv_h;
         }
     }
 
+    let inv_l1_sq = inv_l1 * inv_l1;
     if (slot == 0u) {
-        return coeff * (elen / l1_sq) * n1;
-    } else if (slot == 1u) {
-        return coeff * (elen / l2_sq) * n2;
+        return (coeff * elen * inv_l1_sq) * n1;
     }
-    let inv_e = 1.0 / elen;
-    let d_p1 = dot(xq - xo0, e) * inv_e;
-    let d_p2 = dot(xq - xo1, e) * inv_e;
+    let inv_l2_sq = inv_l2 * inv_l2;
+    if (slot == 1u) {
+        return (coeff * elen * inv_l2_sq) * n2;
+    }
+    if (slot == 2u) {
+        let d_p1 = dot(xq - xo0, e) * inv_e;
+        let d_p2 = dot(xq - xo1, e) * inv_e;
+        return coeff * (-(d_p1 * inv_l1_sq) * n1 - (d_p2 * inv_l2_sq) * n2);
+    }
     let d_q1 = dot(xo0 - xp, e) * inv_e;
     let d_q2 = dot(xo1 - xp, e) * inv_e;
-    if (slot == 2u) {
-        return coeff * (-(d_p1 / l1_sq) * n1 - (d_p2 / l2_sq) * n2);
-    }
-    return coeff * (-(d_q1 / l1_sq) * n1 - (d_q2 / l2_sq) * n2);
+    return coeff * (-(d_q1 * inv_l1_sq) * n1 - (d_q2 * inv_l2_sq) * n2);
 }
 
 // Stable Neo-Hookean volumetric tetrahedron gradient (Smith et al. 2018).
