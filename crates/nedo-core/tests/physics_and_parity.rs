@@ -866,3 +866,311 @@ fn symmetric_seams_and_collider_preserve_lateral_symmetry() {
         "unexpected velocity spike on stiff symmetric seams: max_speed={max_speed:.2}m/s"
     );
 }
+
+#[test]
+fn dense_hashed_collider_preserves_lateral_symmetry() {
+    let gpu = NedoGpu::new_headless().expect("GPU adapter");
+    // Symmetric square sheet (odd nx so center column lies on x = 0) falling
+    // onto the dense north pole of a tightly tessellated sphere (4096 tris,
+    // >256 tris in the polar spatial-hash cell).
+    let (nx, ny) = (17usize, 17usize);
+    let span = 0.24;
+    let mut positions = Vec::with_capacity(nx * ny);
+    let mut uv = Vec::with_capacity(nx * ny);
+    let mut tris = Vec::new();
+    for j in 0..ny {
+        for i in 0..nx {
+            let u = i as f64 / (nx - 1) as f64 * span;
+            let v = j as f64 / (ny - 1) as f64 * span;
+            positions.push([u - 0.5 * span, 0.095, v - 0.5 * span]);
+            uv.push([u, v]);
+        }
+    }
+    for j in 0..ny - 1 {
+        for i in 0..nx - 1 {
+            let a = (j * nx + i) as u32;
+            let b = a + 1;
+            let c = a + nx as u32;
+            let d = c + 1;
+            // Mirror triangulation across x = 0 so left and right halves are exact reflections.
+            if i < (nx - 1) / 2 {
+                tris.push([a, c, b]);
+                tris.push([b, c, d]);
+            } else {
+                tris.push([a, c, d]);
+                tris.push([a, d, b]);
+            }
+        }
+    }
+
+    let n = positions.len();
+    let masses = lumped_cloth_masses(n, &tris, &uv, 0.2);
+    let mut mat = ClothMaterial::orthotropic(3000.0, 3000.0, 600.0, 3000.0);
+    mat.bend_warp = 5e-3;
+    mat.bend_weft = 5e-3;
+    mat.bend_bias = 5e-3;
+
+    let mut sphere = build_sphere(0.08, 32, 64);
+    sphere.radius = 0.005;
+    sphere.stiffness = 2000.0;
+    sphere.friction = 0.4;
+
+    let prob = Problem {
+        positions,
+        velocities: vec![[0.0; 3]; n],
+        masses,
+        pinned: vec![false; n],
+        uv,
+        tri_material: vec![0; tris.len()],
+        tris,
+        materials: vec![mat],
+        seams: Vec::new(),
+        colliders: vec![sphere],
+        ..Default::default()
+    };
+
+    let cfg = SimConfig {
+        dt: 1.0 / 240.0,
+        iterations: 16,
+        gravity: [0.0, -9.81, 0.0],
+        damping_rate: 2.0,
+        self_contact: true,
+        enable_dat: true,
+        ..Default::default()
+    };
+    let mut solver = NedoSolver::new(gpu, &prob, cfg).expect("solver");
+    solver.step_many(45);
+
+    let st = solver.read_stats().expect("stats");
+    assert_eq!(st.nonfinite, 0);
+    let pos = solver.read_positions().expect("pos");
+
+    let mean_x: f64 = pos.iter().map(|p| p[0] as f64).sum::<f64>() / n as f64;
+    let mut pos_asym = 0.0f64;
+    for j in 0..ny {
+        for i in 0..nx / 2 {
+            let a = pos[j * nx + i];
+            let b = pos[j * nx + (nx - 1 - i)];
+            pos_asym = pos_asym
+                .max(((a[0] + b[0]) as f64).abs())
+                .max(((a[1] - b[1]) as f64).abs())
+                .max(((a[2] - b[2]) as f64).abs());
+        }
+    }
+
+    assert!(
+        mean_x.abs() < 5e-4,
+        "dense hashed collider broke lateral symmetry: mean_x={mean_x:.3e}m (pos_asym={pos_asym:.3e}m)"
+    );
+    assert!(
+        pos_asym < 1e-3,
+        "dense hashed collider mirror asymmetry: pos_asym={pos_asym:.3e}m (mean_x={mean_x:.3e}m)"
+    );
+}
+
+#[test]
+fn stiff_seamed_waistband_holds_on_tapered_cone() {
+    let gpu = NedoGpu::new_headless().expect("GPU adapter");
+    // Closed 2-panel cylinder with stiff k=40000 seams clamped around a tapered
+    // waist-to-hip cone (mirrors tight garment waistband / bodice under body contact + friction).
+    let (nx, ny) = (25usize, 5usize);
+    let (w, h_cyl) = (0.37, 0.03);
+    let r_init = 0.145; // matches initial placement radius larger than waist (0.91m vs 0.74m rest)
+    let mut positions = Vec::with_capacity(2 * nx * ny);
+    let mut uv = Vec::with_capacity(2 * nx * ny);
+    let mut tris = Vec::new();
+    for side in 0..2 {
+        let base = (side * nx * ny) as u32;
+        for j in 0..ny {
+            for i in 0..nx {
+                let u = i as f64 / (nx - 1) as f64 * w;
+                let v = j as f64 / (ny - 1) as f64 * h_cyl;
+                let theta = if side == 0 {
+                    -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * (i as f64 / (nx - 1) as f64)
+                } else {
+                    std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * (i as f64 / (nx - 1) as f64)
+                };
+                positions.push([r_init * theta.sin(), 1.00 - v, r_init * theta.cos()]);
+                uv.push([u, v]);
+            }
+        }
+        for j in 0..ny - 1 {
+            for i in 0..nx - 1 {
+                let a = base + (j * nx + i) as u32;
+                let b = a + 1;
+                let c = a + nx as u32;
+                let d = c + 1;
+                tris.push([a, c, b]);
+                tris.push([b, c, d]);
+            }
+        }
+    }
+    let half = nx * ny;
+    let mut seams = Vec::new();
+    for j in 0..ny - 1 {
+        let a0 = (j * nx + (nx - 1)) as u32;
+        let a1 = ((j + 1) * nx + (nx - 1)) as u32;
+        let a_in = (j * nx + (nx - 2)) as u32;
+        let b0 = half as u32 + (j * nx) as u32;
+        let b1 = half as u32 + ((j + 1) * nx) as u32;
+        let b_in = half as u32 + (j * nx + 1) as u32;
+        for &wb in &[0.25, 0.75] {
+            seams.push(SeamSample {
+                tri_a: [a0, a1, a_in],
+                bary_a: [1.0 - wb, wb, 0.0],
+                tri_b: [b0, b1, b_in],
+                bary_b: [1.0 - wb, wb, 0.0],
+                rest_len: 0.0,
+                stiffness: 40_000.0,
+                damping: 2.5,
+                ramp_start: 0.0,
+                ramp_duration: 0.0,
+            });
+            let la0 = (j * nx) as u32;
+            let la1 = ((j + 1) * nx) as u32;
+            let la_in = (j * nx + 1) as u32;
+            let rb0 = half as u32 + (j * nx + (nx - 1)) as u32;
+            let rb1 = half as u32 + ((j + 1) * nx + (nx - 1)) as u32;
+            let rb_in = half as u32 + (j * nx + (nx - 2)) as u32;
+            seams.push(SeamSample {
+                tri_a: [la0, la1, la_in],
+                bary_a: [1.0 - wb, wb, 0.0],
+                tri_b: [rb0, rb1, rb_in],
+                bary_b: [1.0 - wb, wb, 0.0],
+                rest_len: 0.0,
+                stiffness: 40_000.0,
+                damping: 2.5,
+                ramp_start: 0.0,
+                ramp_duration: 0.0,
+            });
+        }
+    }
+    let n = positions.len();
+    // Hang extra skirt weight on the bottom edge (2.5 N total ~ heavy pleated skirt).
+    let mut masses = lumped_cloth_masses(n, &tris, &uv, 0.042);
+    for side in 0..2 {
+        for i in 0..nx {
+            masses[side * half + (ny - 1) * nx + i] += 0.25 / (2 * nx) as f64;
+        }
+    }
+    let mut mat = ClothMaterial::orthotropic(950.0, 520.0, 100.0, 120.0);
+    mat.bend_warp = 1e-4;
+    mat.bend_weft = 1e-4;
+    mat.bend_bias = 1e-4;
+
+    // Tapered waist-to-hip cone: r=0.12m at y=1.02 flaring to r=0.16m at y=0.84.
+    let (n_lat, n_lon) = (16usize, 48usize);
+    let mut cpos = Vec::new();
+    for il in 0..=n_lat {
+        let t = il as f64 / n_lat as f64;
+        let y = 1.05 - 0.30 * t;
+        let r = if y > 1.00 {
+            0.121
+        } else if y > 0.85 {
+            0.121 + 0.040 * ((1.00 - y) / 0.15)
+        } else {
+            0.161
+        };
+        for jl in 0..n_lon {
+            let th = 2.0 * std::f64::consts::PI * jl as f64 / n_lon as f64;
+            cpos.push([r * th.sin(), y, r * th.cos()]);
+        }
+    }
+    let mut ctris = Vec::new();
+    for il in 0..n_lat {
+        for jl in 0..n_lon {
+            let jn = (jl + 1) % n_lon;
+            let a = (il * n_lon + jl) as u32;
+            let b = (il * n_lon + jn) as u32;
+            let c = ((il + 1) * n_lon + jl) as u32;
+            let d = ((il + 1) * n_lon + jn) as u32;
+            ctris.push([a, c, b]);
+            ctris.push([b, c, d]);
+        }
+    }
+    let col = ColliderMesh {
+        prev_positions: cpos.clone(),
+        positions: cpos,
+        tris: ctris,
+        radius: 0.0058,
+        stiffness: 5000.0,
+        friction: 0.22,
+    };
+
+    let prob = Problem {
+        positions,
+        velocities: vec![[0.0; 3]; n],
+        masses,
+        pinned: vec![false; n],
+        uv,
+        tri_material: vec![0; tris.len()],
+        tris,
+        materials: vec![mat],
+        seams,
+        colliders: vec![col],
+        ..Default::default()
+    };
+
+    let cfg = SimConfig {
+        dt: 1.0 / 720.0,
+        iterations: 20,
+        gravity: [0.0, 0.0, 0.0],
+        damping_rate: 2.0,
+        self_contact: true,
+        cloth_contact_radius: 0.002,
+        cloth_contact_stiffness: 1000.0,
+        cloth_friction: 0.1,
+        enable_dat: false,
+        detect_every_iters: 8,
+        ..Default::default()
+    };
+    let mut solver = NedoSolver::new(gpu.clone(), &prob, cfg).expect("solver");
+    solver.step_many(144); // 0.2s zero-g assembly
+    let pos_asm = solver.read_positions().expect("pos_asm");
+    let r_asm: f64 = pos_asm
+        .iter()
+        .map(|p| ((p[0] * p[0] + p[2] * p[2]) as f64).sqrt())
+        .sum::<f64>()
+        / n as f64;
+    eprintln!("waist_cone after asm: r_mean={r_asm:.4}m (perim~{:.4}m)", 2.0 * std::f64::consts::PI * r_asm);
+
+    let mut prob_drape = prob;
+    prob_drape.positions = pos_asm.iter().map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]).collect();
+    let cfg_drape = SimConfig {
+        dt: 1.0 / 360.0,
+        iterations: 36,
+        gravity: [0.0, -9.81, 0.0],
+        damping_rate: 5.0,
+        self_contact: true,
+        cloth_contact_radius: 0.002,
+        cloth_contact_stiffness: 1000.0,
+        cloth_friction: 0.22,
+        enable_dat: true,
+        detect_every_iters: 5,
+        ..Default::default()
+    };
+    let mut solver = NedoSolver::new(gpu, &prob_drape, cfg_drape).expect("solver drape");
+    solver.step_many(180); // 0.5s under gravity
+    let st = solver.read_stats().expect("stats");
+    let pos = solver.read_positions().expect("pos");
+    let pos_ref = &pos;
+    let mean_top_y: f64 = (0..2)
+        .flat_map(|s| (0..nx).map(move |i| pos_ref[s * half + i][1] as f64))
+        .sum::<f64>()
+        / (2 * nx) as f64;
+    let r_mean: f64 = pos
+        .iter()
+        .map(|p| ((p[0] * p[0] + p[2] * p[2]) as f64).sqrt())
+        .sum::<f64>()
+        / n as f64;
+    eprintln!(
+        "waist_cone: top_y={:.4} r_mean={:.4} (perim~{:.4}) res_rms={:.3e} max_v={:.3} nf={}",
+        mean_top_y, r_mean, 2.0 * std::f64::consts::PI * r_mean, st.residual_rms, st.velocity_max, st.nonfinite
+    );
+    assert_eq!(st.nonfinite, 0);
+    assert!(
+        mean_top_y > 0.94,
+        "stiff waistband slipped down waist-hip cone: top_y={mean_top_y:.4}m (r_mean={r_mean:.4}m, max_v={:.3}m/s)",
+        st.velocity_max
+    );
+}

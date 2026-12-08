@@ -706,48 +706,7 @@ fn apply_vt_contact_grad(
     state_buf[5u * ccfg.n_verts + i] = vec4<f32>(hd.xyz + vec3<f32>(ccfg.cloth_k), hd.w);
 }
 
-// ---------- Body Collider Spatial Hash + Contact Gradient (per cloth vertex) ----------
-
-@compute @workgroup_size(64)
-fn col_hash_clear(
-    @builtin(global_invocation_id) gid: vec3<u32>,
-    @builtin(num_workgroups) nwg: vec3<u32>,
-) {
-    let i = lin_id(gid, nwg);
-    if (hlay.col_hash_mask == 0u || i > hlay.col_hash_mask) { return; }
-    atomicStore(&hash_buf[hlay.off_col_hash + i], 0u);
-}
-
-@compute @workgroup_size(64)
-fn col_hash_insert(
-    @builtin(global_invocation_id) gid: vec3<u32>,
-    @builtin(num_workgroups) nwg: vec3<u32>,
-) {
-    let ti = lin_id(gid, nwg);
-    if (hlay.col_hash_mask == 0u || ti >= ccfg.n_col_tris) { return; }
-    let tri = col_data[hlay.off_col_tris + ti];
-    let a = col_data[bitcast<u32>(tri.x)].xyz;
-    let b = col_data[bitcast<u32>(tri.y)].xyz;
-    let c = col_data[bitcast<u32>(tri.z)].xyz;
-    // Tight AABB padding (contact radius + 8 mm recovery margin) keeps cell occupancy low (~2-4 cells/tri).
-    let pad = vec3<f32>(ccfg.body_radius + 0.008);
-    let lo = min(a, min(b, c)) - pad;
-    let hi = max(a, max(b, c)) + pad;
-    let inv_c = bitcast<f32>(hlay.col_inv_cell_bits);
-    let cmin = vec3<i32>(floor(lo * inv_c));
-    let cmax = min(vec3<i32>(floor(hi * inv_c)), cmin + vec3<i32>(12));
-    for (var cx = cmin.x; cx <= cmax.x; cx++) {
-        for (var cy = cmin.y; cy <= cmax.y; cy++) {
-            for (var cz = cmin.z; cz <= cmax.z; cz++) {
-                let h = hash_col_cell(cx, cy, cz);
-                let slot = atomicAdd(&hash_buf[hlay.off_col_hash + h], 1u);
-                if (slot < hlay.col_bucket_cap) {
-                    atomicStore(&hash_buf[hlay.off_col_buckets + h * hlay.col_bucket_cap + slot], ti);
-                }
-            }
-        }
-    }
-}
+// ---------- Body Collider CSR Spatial Hash + Contact Gradient (per cloth vertex) ----------
 
 struct ColSlot {
     cid: u32,
@@ -822,8 +781,10 @@ fn eval_body_contact_grad(
         let inv_c = bitcast<f32>(hlay.col_inv_cell_bits);
         let cell = vec3<i32>(floor(x * inv_c));
         let h = hash_col_cell(cell.x, cell.y, cell.z);
-        count = min(atomicLoad(&hash_buf[hlay.off_col_hash + h]), hlay.col_bucket_cap);
-        bucket_base = hlay.off_col_buckets + h * hlay.col_bucket_cap;
+        let start = atomicLoad(&hash_buf[hlay.off_col_hash + h]);
+        let end = atomicLoad(&hash_buf[hlay.off_col_hash + h + 1u]);
+        count = end - start;
+        bucket_base = hlay.off_col_buckets + start;
     }
 
     for (var s = 0u; s < count; s++) {
@@ -1124,10 +1085,10 @@ fn dat_col_pass(
         if (rq <= base_pad) {
             let cell = vec3<i32>(floor(xr * inv_c));
             let h = hash_col_cell(cell.x, cell.y, cell.z);
-            let cnt = min(atomicLoad(&hash_buf[hlay.off_col_hash + h]), hlay.col_bucket_cap);
-            let base = hlay.off_col_buckets + h * hlay.col_bucket_cap;
-            for (var s = 0u; s < cnt; s++) {
-                let ti = atomicLoad(&hash_buf[base + s]);
+            let start = atomicLoad(&hash_buf[hlay.off_col_hash + h]);
+            let end = atomicLoad(&hash_buf[hlay.off_col_hash + h + 1u]);
+            for (var s = start; s < end; s++) {
+                let ti = atomicLoad(&hash_buf[hlay.off_col_buckets + s]);
                 acc = test_dat_col_tri(ti, xr, rq, acc);
             }
         } else {
@@ -1139,10 +1100,10 @@ fn dat_col_pass(
                 for (var cy = cmin.y; cy <= cmax.y; cy++) {
                     for (var cz = cmin.z; cz <= cmax.z; cz++) {
                         let h = hash_col_cell(cx, cy, cz);
-                        let cnt = min(atomicLoad(&hash_buf[hlay.off_col_hash + h]), hlay.col_bucket_cap);
-                        let base = hlay.off_col_buckets + h * hlay.col_bucket_cap;
-                        for (var s = 0u; s < cnt; s++) {
-                            let ti = atomicLoad(&hash_buf[base + s]);
+                        let start = atomicLoad(&hash_buf[hlay.off_col_hash + h]);
+                        let end = atomicLoad(&hash_buf[hlay.off_col_hash + h + 1u]);
+                        for (var s = start; s < end; s++) {
+                            let ti = atomicLoad(&hash_buf[hlay.off_col_buckets + s]);
                             acc = test_dat_col_tri(ti, xr, rq, acc);
                         }
                     }

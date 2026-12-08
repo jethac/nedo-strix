@@ -21,10 +21,106 @@ const NEDO_POOL_BUCKETS: u32 = 16;
 const META_F32_LEN: usize = 196;
 const META_LOG_SCALE_OFF: usize = 192;
 const HASH_SIZE: u32 = 65536;
-const BUCKET_CAP: u32 = 48;
-const COL_HASH_SIZE: u32 = 32768;
-const COL_BUCKET_CAP: u32 = 128;
+const BUCKET_CAP: u32 = 96;
+const COL_HASH_SIZE: u32 = 65536;
 const COL_HASH_MIN_TRIS: u32 = 256;
+
+fn hash_col_cell_u32(cx: i32, cy: i32, cz: i32, mask: u32) -> usize {
+    let hx = (cx as u32).wrapping_mul(73_856_093);
+    let hy = (cy as u32).wrapping_mul(19_349_663);
+    let hz = (cz as u32).wrapping_mul(83_492_791);
+    ((hx ^ hy ^ hz) & mask) as usize
+}
+
+/// Builds a lossless CSR spatial hash for collider triangles (zero bucket overflow).
+fn build_col_csr(
+    col_verts: &[[f32; 4]],
+    col_tris: &[[u32; 3]],
+    body_r: f32,
+    col_cell: f32,
+    hash_size: u32,
+) -> (Vec<u32>, Vec<u32>) {
+    let mask = hash_size - 1;
+    let inv_c = 1.0f32 / col_cell;
+    let pad = body_r + 0.0081;
+    let mut counts = vec![0u32; hash_size as usize];
+    for &[ia, ib, ic] in col_tris {
+        let a = col_verts[ia as usize];
+        let b = col_verts[ib as usize];
+        let c = col_verts[ic as usize];
+        let lo = [
+            a[0].min(b[0]).min(c[0]) - pad,
+            a[1].min(b[1]).min(c[1]) - pad,
+            a[2].min(b[2]).min(c[2]) - pad,
+        ];
+        let hi = [
+            a[0].max(b[0]).max(c[0]) + pad,
+            a[1].max(b[1]).max(c[1]) + pad,
+            a[2].max(b[2]).max(c[2]) + pad,
+        ];
+        let cmin = [
+            (lo[0] * inv_c).floor() as i32,
+            (lo[1] * inv_c).floor() as i32,
+            (lo[2] * inv_c).floor() as i32,
+        ];
+        let cmax = [
+            (hi[0] * inv_c).floor() as i32,
+            (hi[1] * inv_c).floor() as i32,
+            (hi[2] * inv_c).floor() as i32,
+        ];
+        for cx in cmin[0]..=cmax[0] {
+            for cy in cmin[1]..=cmax[1] {
+                for cz in cmin[2]..=cmax[2] {
+                    counts[hash_col_cell_u32(cx, cy, cz, mask)] += 1;
+                }
+            }
+        }
+    }
+    let mut offsets = vec![0u32; hash_size as usize + 1];
+    for h in 0..hash_size as usize {
+        offsets[h + 1] = offsets[h] + counts[h];
+    }
+    let total = offsets[hash_size as usize] as usize;
+    let mut items = vec![0u32; total.max(1)];
+    let mut cursor = offsets[..hash_size as usize].to_vec();
+    for (ti, &[ia, ib, ic]) in col_tris.iter().enumerate() {
+        let a = col_verts[ia as usize];
+        let b = col_verts[ib as usize];
+        let c = col_verts[ic as usize];
+        let lo = [
+            a[0].min(b[0]).min(c[0]) - pad,
+            a[1].min(b[1]).min(c[1]) - pad,
+            a[2].min(b[2]).min(c[2]) - pad,
+        ];
+        let hi = [
+            a[0].max(b[0]).max(c[0]) + pad,
+            a[1].max(b[1]).max(c[1]) + pad,
+            a[2].max(b[2]).max(c[2]) + pad,
+        ];
+        let cmin = [
+            (lo[0] * inv_c).floor() as i32,
+            (lo[1] * inv_c).floor() as i32,
+            (lo[2] * inv_c).floor() as i32,
+        ];
+        let cmax = [
+            (hi[0] * inv_c).floor() as i32,
+            (hi[1] * inv_c).floor() as i32,
+            (hi[2] * inv_c).floor() as i32,
+        ];
+        for cx in cmin[0]..=cmax[0] {
+            for cy in cmin[1]..=cmax[1] {
+                for cz in cmin[2]..=cmax[2] {
+                    let h = hash_col_cell_u32(cx, cy, cz, mask);
+                    let idx = cursor[h] as usize;
+                    cursor[h] += 1;
+                    items[idx] = ti as u32;
+                }
+            }
+        }
+    }
+    items.truncate(total);
+    (offsets, items)
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -252,6 +348,10 @@ pub struct NedoSolver {
     ccfg_gpu: ContactParamsGpu,
     hlay_gpu: HashLayoutGpu,
     col_curr_cpu: Vec<[f32; 4]>,
+    col_tris_cpu: Vec<[u32; 3]>,
+    col_cell: f32,
+    col_body_r: f32,
+    col_items_cap: u32,
     attach_verts: Vec<u32>,
 
     pub pos_buf: wgpu::Buffer,
@@ -295,8 +395,6 @@ pub struct NedoSolver {
     pl_vt_contact: wgpu::ComputePipeline,
     pl_ee_contact: wgpu::ComputePipeline,
     pl_vt_apply: wgpu::ComputePipeline,
-    pl_col_hash_clear: wgpu::ComputePipeline,
-    pl_col_hash_insert: wgpu::ComputePipeline,
     pl_body_contact: wgpu::ComputePipeline,
     pl_dat_vt: wgpu::ComputePipeline,
     pl_dat_ee: wgpu::ComputePipeline,
@@ -546,6 +644,7 @@ impl NedoSolver {
         let mut col_verts: Vec<[f32; 4]> = Vec::new();
         let mut col_prev: Vec<[f32; 4]> = Vec::new();
         let mut col_tris: Vec<[f32; 4]> = Vec::new();
+        let mut col_tris_cpu: Vec<[u32; 3]> = Vec::new();
         let mut body_r = 0.0f32;
         let mut body_k = 0.0f32;
         let mut body_mu = 0.0f32;
@@ -560,10 +659,12 @@ impl NedoSolver {
                 col_prev.push([pp[0] as f32, pp[1] as f32, pp[2] as f32, 0.0]);
             }
             for t in &c.tris {
+                let tri_u = [base + t[0], base + t[1], base + t[2]];
+                col_tris_cpu.push(tri_u);
                 col_tris.push([
-                    f32::from_bits(base + t[0]),
-                    f32::from_bits(base + t[1]),
-                    f32::from_bits(base + t[2]),
+                    f32::from_bits(tri_u[0]),
+                    f32::from_bits(tri_u[1]),
+                    f32::from_bits(tri_u[2]),
                     f32::from_bits(ci as u32),
                 ]);
             }
@@ -582,7 +683,7 @@ impl NedoSolver {
 
         // Compute adaptive collider spatial-hash cell size for meshes > COL_HASH_MIN_TRIS.
         let use_col_hash = n_col_tris > COL_HASH_MIN_TRIS;
-        let col_cell = if use_col_hash {
+        let (mut col_cell, init_col_csr) = if use_col_hash {
             let mut extents = Vec::with_capacity(n_col_tris as usize);
             for c in &prob.colliders {
                 for t in &c.tris {
@@ -603,9 +704,18 @@ impl NedoSolver {
                 .get((extents.len() * 9) / 10)
                 .copied()
                 .unwrap_or(0.035);
-            (p90 * 0.85).max(body_r * 4.5).clamp(0.028, 0.06)
+            let mut cell = (p90 * 0.85).max(body_r * 4.5).clamp(0.028, 0.06);
+            let mut csr = build_col_csr(&col_curr_cpu, &col_tris_cpu, body_r, cell, COL_HASH_SIZE);
+            for _ in 0..5 {
+                if csr.1.len() <= 2_000_000 {
+                    break;
+                }
+                cell *= 2.0;
+                csr = build_col_csr(&col_curr_cpu, &col_tris_cpu, body_r, cell, COL_HASH_SIZE);
+            }
+            (cell, Some(csr))
         } else {
-            0.05
+            (0.05, None)
         };
 
         // Pack constraints buffer: springs (2 vec4s), seams (5 vec4s), compliant attachments (2 vec4s)
@@ -669,9 +779,9 @@ impl NedoSolver {
             cons_data.push([0.0; 4]);
         }
 
-        let max_vt_pairs = (n_safe * 16).max(8192);
+        let max_vt_pairs = (n_safe * 64).max(8192);
         let max_ee_pairs = if cfg.self_contact && n_edges > 0 {
-            (n_safe * 8).max(2048)
+            (n_safe * 16).max(2048)
         } else {
             0
         };
@@ -685,12 +795,14 @@ impl NedoSolver {
         } else {
             off_ee_pairs
         };
-        let (off_col_buckets, col_hash_mask, col_bucket_cap, hash_total_u32) = if use_col_hash {
-            let ob = off_col_hash + COL_HASH_SIZE;
-            (ob, COL_HASH_SIZE - 1, COL_BUCKET_CAP, ob + COL_HASH_SIZE * COL_BUCKET_CAP)
+        let (off_col_buckets, col_hash_mask, col_items_cap, hash_total_u32) = if let Some((_, ref items)) = init_col_csr {
+            let ob = off_col_hash + COL_HASH_SIZE + 1;
+            let cap = (items.len() as u32 * 2).max(n_col_tris * 16).max(1);
+            (ob, COL_HASH_SIZE - 1, cap, ob + cap)
         } else {
             (off_col_hash, 0, 0, off_col_hash)
         };
+        let col_bucket_cap = col_items_cap;
 
         let hlay_gpu = HashLayoutGpu {
             off_buckets,
@@ -1089,8 +1201,6 @@ impl NedoSolver {
         let pl_vt_contact = mk_pl("eval_vt_contact_grad", &pl_lay_col, &col_mod, "eval_vt_contact_grad");
         let pl_ee_contact = mk_pl("eval_ee_contact_grad", &pl_lay_col, &col_mod, "eval_ee_contact_grad");
         let pl_vt_apply = mk_pl("apply_vt_contact_grad", &pl_lay_col, &col_mod, "apply_vt_contact_grad");
-        let pl_col_hash_clear = mk_pl("col_hash_clear", &pl_lay_col, &col_mod, "col_hash_clear");
-        let pl_col_hash_insert = mk_pl("col_hash_insert", &pl_lay_col, &col_mod, "col_hash_insert");
         let pl_body_contact = mk_pl("eval_body_contact_grad", &pl_lay_col, &col_mod, "eval_body_contact_grad");
         let pl_dat_vt = mk_pl("dat_vt_pass", &pl_lay_col, &col_mod, "dat_vt_pass");
         let pl_dat_ee = mk_pl("dat_ee_pass", &pl_lay_col, &col_mod, "dat_ee_pass");
@@ -1141,6 +1251,10 @@ impl NedoSolver {
             ccfg_gpu,
             hlay_gpu,
             col_curr_cpu,
+            col_tris_cpu,
+            col_cell,
+            col_body_r: body_r,
+            col_items_cap,
             attach_verts,
             pos_buf,
             state_buf,
@@ -1177,39 +1291,57 @@ impl NedoSolver {
             pl_vt_contact,
             pl_ee_contact,
             pl_vt_apply,
-            pl_col_hash_clear,
-            pl_col_hash_insert,
             pl_body_contact,
             pl_dat_vt,
             pl_dat_ee,
             pl_dat_col,
             pl_dat_apply,
         };
-        solver.rebuild_collider_hash();
+        if let Some((offsets, items)) = init_col_csr {
+            solver.gpu.queue.write_buffer(
+                &solver.hash_buf,
+                solver.hlay_gpu.off_col_hash as u64 * 4,
+                bytemuck::cast_slice(&offsets),
+            );
+            if !items.is_empty() {
+                solver.gpu.queue.write_buffer(
+                    &solver.hash_buf,
+                    solver.hlay_gpu.off_col_buckets as u64 * 4,
+                    bytemuck::cast_slice(&items),
+                );
+            }
+        }
+        let _ = &mut col_cell;
         Ok(solver)
     }
 
-    /// Rebuilds the GPU body-collider spatial hash from the current `col_data_buf`.
-    /// Called automatically on construction and after `update_collider_positions`.
+    /// Rebuilds the GPU body-collider CSR spatial hash from `col_curr_cpu`.
+    /// Called automatically after `update_collider_positions`.
     pub fn rebuild_collider_hash(&self) {
         if self.hlay_gpu.col_hash_mask == 0 || self.n_col_tris == 0 {
             return;
         }
-        let mut enc = self.gpu.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("nedo-col-hash"),
-                timestamp_writes: None,
-            });
-            pass.set_bind_group(0, &self.bg_col, &[]);
-            let (cx, cy) = dispatch_2d((self.hlay_gpu.col_hash_mask + 1).div_ceil(64));
-            pass.set_pipeline(&self.pl_col_hash_clear);
-            pass.dispatch_workgroups(cx, cy, 1);
-            let (tx, ty) = dispatch_2d(self.n_col_tris.div_ceil(64));
-            pass.set_pipeline(&self.pl_col_hash_insert);
-            pass.dispatch_workgroups(tx, ty, 1);
+        let (offsets, items) = build_col_csr(
+            &self.col_curr_cpu,
+            &self.col_tris_cpu,
+            self.col_body_r,
+            self.col_cell,
+            self.hlay_gpu.col_hash_mask + 1,
+        );
+        if items.len() <= self.col_items_cap as usize {
+            self.gpu.queue.write_buffer(
+                &self.hash_buf,
+                self.hlay_gpu.off_col_hash as u64 * 4,
+                bytemuck::cast_slice(&offsets),
+            );
+            if !items.is_empty() {
+                self.gpu.queue.write_buffer(
+                    &self.hash_buf,
+                    self.hlay_gpu.off_col_buckets as u64 * 4,
+                    bytemuck::cast_slice(&items),
+                );
+            }
         }
-        self.gpu.queue.submit([enc.finish()]);
     }
 
     /// Updates all collider vertex positions for keyframed or skinned body motion,

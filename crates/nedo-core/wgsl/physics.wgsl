@@ -251,9 +251,7 @@ fn membrane_grad(
     add_hess_rank1(h_diag, h_off, 0.50 * area * (c22 + kd), vv);
     add_hess_rank1(h_diag, h_off, 0.50 * area * (c66 + 0.5 * kd), vs);
     let geom_s = area * max(max(s00, s11), 0.0) * dot(be, be);
-    let grav_m = vec3<f32>(pcfg.gravity_x, pcfg.gravity_y, pcfg.gravity_z);
-    let k_iso_w = select(0.20, 0.0, dot(grav_m, grav_m) < 0.01);
-    *h_diag = *h_diag + vec3<f32>(0.5 * geom_s + k_iso_w * max(k_mem, 0.0));
+    *h_diag = *h_diag + vec3<f32>(0.5 * geom_s + 0.20 * max(k_mem, 0.0));
     // Optional normal pressure load (Pa) stored as f32 bits in t.idx.w:
     // Force per corner = (pressure / 6) * (e1 x e2); gradient = -force.
     let press = bitcast<f32>(t.idx.w);
@@ -520,6 +518,7 @@ fn propose_step(
             }
         }
         var raw_step = 0.5 * g_newton;
+        let q_newton = dot(neg_g, g_newton);
         let gn_len = length(g_newton);
         if (gn_len > 1.0e-12 && d_len > 1.0e-12) {
             let n_hat = g_newton / gn_len;
@@ -538,7 +537,7 @@ fn propose_step(
                         h02 * d_safe.x + h12 * d_safe.y + h22 * d_safe.z,
                     );
                     let dhd = dot(d_safe, hd);
-                    if (dhd > 1.0e-16) {
+                    if (dhd > 1.0e-16 && g_dot_d * g_dot_d >= 0.25 * q_newton * dhd) {
                         let alpha_q = g_dot_d / dhd;
                         raw_step = (0.5 * alpha_q) * d_safe;
                     }
