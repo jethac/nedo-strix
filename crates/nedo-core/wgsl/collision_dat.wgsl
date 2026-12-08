@@ -34,7 +34,7 @@ struct ContactParams {
 //   0: ccfg (uniform)
 //   1: hlay (uniform)
 //   2: pos (rw, vec4: xyz, inv_mass)
-//   3: state_buf (rw, 5*N: xt, xref, vel, y_pred, dx)
+//   3: state_buf (rw, 7*N: xt, xref, vel, y_pred, dx, H_diag, H_off)
 //   4: vecs (rw, 6*N: [0*N]=grad_in += contact/constraint gradients)
 //   5: cloth_tris (r, array<vec4<u32>>: i0, i1, i2, pad)
 //   6: col_data (r, array<vec4<f32>>: collider verts + prev verts + packed tri indices)
@@ -245,7 +245,8 @@ fn eval_constraints_grad(
     if (c0 == c1) { return; }
 
     var g_acc = vec3<f32>(0.0);
-    var h_acc = 0.0;
+    var h_diag = vec3<f32>(0.0);
+    var h_off = vec3<f32>(0.0);
     for (var k = c0; k < c1; k++) {
         let item = topo[hlay.off_vc_items + k];
         let kind = item >> 30u;
@@ -267,17 +268,20 @@ fn eval_constraints_grad(
             let rest_len = s0.z;
             let stiff = s0.w;
             let damp = s1.x;
+            let k_tot = stiff + damp * ccfg.inv_h;
             var g_a = vec3<f32>(0.0);
             if (rest_len <= 1.0e-9) {
                 g_a = stiff * d + damp * vrel;
+                h_diag = h_diag + vec3<f32>(k_tot);
             } else {
                 let len = length(d);
                 if (len > 1.0e-8) {
                     let dir = d / len;
                     g_a = (stiff * (len - rest_len) + damp * dot(vrel, dir)) * dir;
+                    h_diag = h_diag + k_tot * (dir * dir);
+                    h_off = h_off + k_tot * vec3<f32>(dir.x * dir.y, dir.x * dir.z, dir.y * dir.z);
                 }
             }
-            h_acc = h_acc + stiff + damp * ccfg.inv_h;
             if (slot == 0u) {
                 g_acc = g_acc + g_a;
             } else {
@@ -318,15 +322,6 @@ fn eval_constraints_grad(
             let vrel = ((pa - pta) - (pb - ptb)) * ccfg.inv_h;
             let rest_len = s1.z;
             var g_pa = vec3<f32>(0.0);
-            if (rest_len <= 1.0e-9) {
-                g_pa = stiff * d + damp * vrel;
-            } else {
-                let len = length(d);
-                if (len > 1.0e-8) {
-                    let dir = d / len;
-                    g_pa = (stiff * (len - rest_len) + damp * dot(vrel, dir)) * dir;
-                }
-            }
             var w = 0.0;
             if (slot == 0u) { w = wa.x; }
             else if (slot == 1u) { w = wa.y; }
@@ -334,8 +329,20 @@ fn eval_constraints_grad(
             else if (slot == 3u) { w = -wb.x; }
             else if (slot == 4u) { w = -wb.y; }
             else { w = -wb.z; }
+            let k_w = w * w * (stiff + damp * ccfg.inv_h);
+            if (rest_len <= 1.0e-9) {
+                g_pa = stiff * d + damp * vrel;
+                h_diag = h_diag + vec3<f32>(k_w);
+            } else {
+                let len = length(d);
+                if (len > 1.0e-8) {
+                    let dir = d / len;
+                    g_pa = (stiff * (len - rest_len) + damp * dot(vrel, dir)) * dir;
+                    h_diag = h_diag + k_w * (dir * dir);
+                    h_off = h_off + k_w * vec3<f32>(dir.x * dir.y, dir.x * dir.z, dir.y * dir.z);
+                }
+            }
             g_acc = g_acc + w * g_pa;
-            h_acc = h_acc + w * w * (stiff + damp * ccfg.inv_h);
         } else {
             // Compliant attachment: 2 vec4s at hlay.off_attach + idx * 2
             let base = hlay.off_attach + idx * 2u;
@@ -345,14 +352,16 @@ fn eval_constraints_grad(
             let stiff = a1.x * rf;
             if (stiff > 0.0) {
                 g_acc = g_acc + stiff * (pos[i].xyz - a0.xyz);
-                h_acc = h_acc + stiff;
+                h_diag = h_diag + vec3<f32>(stiff);
             }
         }
     }
 
     vecs[i] = vec4<f32>(vecs[i].xyz + g_acc, vecs[i].w);
-    let yp = state_buf[3u * n + i];
-    state_buf[3u * n + i] = vec4<f32>(yp.xyz, yp.w + h_acc);
+    let hd = state_buf[5u * n + i];
+    let ho = state_buf[6u * n + i];
+    state_buf[5u * n + i] = vec4<f32>(hd.xyz + h_diag, hd.w + h_off.x);
+    state_buf[6u * n + i] = vec4<f32>(ho.x + h_off.y, ho.y + h_off.z, ho.z, ho.w);
 }
 
 // ---------- Spatial-Hash Clear & Insert (cloth triangles for VT self-contact) ----------
@@ -693,8 +702,8 @@ fn apply_vt_contact_grad(
     if (pos[i].w <= 0.0 || (qx == 0 && qy == 0 && qz == 0)) { return; }
     let g = vec3<f32>(f32(qx), f32(qy), f32(qz)) * VT_GRAD_INV_SCALE;
     vecs[i] = vec4<f32>(vecs[i].xyz + g, vecs[i].w);
-    let yp = state_buf[3u * ccfg.n_verts + i];
-    state_buf[3u * ccfg.n_verts + i] = vec4<f32>(yp.xyz, yp.w + ccfg.cloth_k);
+    let hd = state_buf[5u * ccfg.n_verts + i];
+    state_buf[5u * ccfg.n_verts + i] = vec4<f32>(hd.xyz + vec3<f32>(ccfg.cloth_k), hd.w);
 }
 
 // ---------- Body Collider Spatial Hash + Contact Gradient (per cloth vertex) ----------
@@ -899,9 +908,11 @@ fn eval_body_contact_grad(
             g = g + c_friction_grad(rel_disp, best_n, ccfg.body_mu * load, ccfg.friction_eps_h);
         }
         vecs[i] = vec4<f32>(vecs[i].xyz + g, vecs[i].w);
-        let h_c = 0.5 * ccfg.body_k;
-        let yp = state_buf[3u * n + i];
-        state_buf[3u * n + i] = vec4<f32>(yp.xyz, yp.w + h_c);
+        let h_c = ccfg.body_k * (0.5 + 2.0 * pen / max(r, 1.0e-6));
+        let hd = state_buf[5u * n + i];
+        let ho = state_buf[6u * n + i];
+        state_buf[5u * n + i] = vec4<f32>(hd.xyz + h_c * (best_n * best_n), hd.w + h_c * best_n.x * best_n.y);
+        state_buf[6u * n + i] = vec4<f32>(ho.x + h_c * best_n.x * best_n.z, ho.y + h_c * best_n.y * best_n.z, ho.z, ho.w);
     }
 }
 

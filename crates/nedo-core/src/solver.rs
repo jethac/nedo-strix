@@ -353,13 +353,13 @@ impl NedoSolver {
             let v = prob.velocities.get(i).copied().unwrap_or([0.0; 3]);
             vel_init.push([v[0] as f32, v[1] as f32, v[2] as f32, 0.0]);
         }
-        // state_buf = [xt, xref, vel, y_pred, dx]
-        let mut state_init = Vec::with_capacity(5 * n_safe as usize);
+        // state_buf = [xt, xref, vel, y_pred, dx, H_diag(xx,yy,zz,xy), H_off(xz,yz,0,0)]
+        let mut state_init = Vec::with_capacity(7 * n_safe as usize);
         state_init.extend_from_slice(&pos_init); // xt
         state_init.extend_from_slice(&pos_init); // xref
         state_init.extend_from_slice(&vel_init); // vel
         state_init.extend_from_slice(&pos_init); // y_pred
-        state_init.extend(std::iter::repeat_n([0.0f32; 4], n_safe as usize)); // dx
+        state_init.extend(std::iter::repeat_n([0.0f32; 4], 3 * n_safe as usize)); // dx + H3x3
 
         // Build cloth TriDataGpu + cloth_tris
         let mut tris_gpu = Vec::with_capacity(prob.tris.len().max(1));
