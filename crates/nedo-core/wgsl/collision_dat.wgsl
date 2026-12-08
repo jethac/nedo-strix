@@ -1331,7 +1331,7 @@ fn dat_project_col_slot(sl: ColSlot, dx_in: vec3<f32>) -> vec3<f32> {
     let approach = -dot(nrm, dx_in);
     if (approach <= 0.0) { return dx_in; }
     let r_c = col_data[hlay.off_col_params + sl.cid].x;
-    let clearance = max(d - 0.5 * r_c, 0.0);
+    let clearance = max(d - r_c, 0.0);
     let allow = ccfg.dat_gamma * clearance;
     if (approach > allow) {
         return dx_in + (approach - allow) * nrm;

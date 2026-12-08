@@ -182,7 +182,9 @@ pub struct SimConfig {
     pub chebyshev_rho: Option<f64>,
     /// Blend aligned neural direction into local block-Newton steps (default `true`).
     pub use_neural_direction: bool,
-    /// Use vertex-colored Gauss-Seidel sweeps (`1.0 * H^-1 (-g)` per color) instead of simultaneous Jacobi updates (default `false`).
+    /// Optional minimum isotropic displacement bound (m) per detection (default `None`).
+    pub min_iso_bound: Option<f64>,
+    /// Enable vertex-colored Gauss-Seidel sweeps (`1.0 * H^-1 (-g)` per color) instead of simultaneous Jacobi updates (default `false`).
     pub colored_gauss_seidel: bool,
 }
 
@@ -208,6 +210,7 @@ impl Default for SimConfig {
             reflection_equivariance: false,
             self_contact_topo_depth: 2,
             enable_ee_self_contact: true,
+            min_iso_bound: None,
             chebyshev_rho: None,
             use_neural_direction: true,
             colored_gauss_seidel: false,
@@ -572,9 +575,10 @@ impl Topology {
                     (None, Some(b)) => (b1, b.kappa_bend, 0.0),
                     _ => (0.0, 0.0, 0.0),
                 };
-                // Discrete hinge stiffness k_B = B * len0 / area_e (so energy = 0.5 * B * len0^2 / area_e * theta^2)
+                // Discrete hinge stiffness k_B = B * len0 / area_e (so energy = 0.5 * B * len0^2 / area_e * theta^2);
+                // hinge damping kappa_b is already in N*m*s/m (multiplied by len0 in the kernel).
                 let kb = b_val * l0 / area_e;
-                let kap = kap_val * l0 / area_e;
+                let kap = kap_val;
                 hinge_len0.push(l0.max(1e-6) as f32);
                 hinge_theta0.push(theta0 as f32);
                 hinge_kb.push(kb as f32);

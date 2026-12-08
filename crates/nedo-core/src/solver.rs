@@ -1001,9 +1001,10 @@ impl NedoSolver {
             }
         }
         let iso_bound = if iso_bound == f64::MAX {
-            0.005f32
+            cfg.min_iso_bound.unwrap_or(0.005) as f32
         } else {
-            iso_bound.max(0.0005) as f32
+            let floor = cfg.min_iso_bound.unwrap_or(0.0005);
+            iso_bound.max(floor) as f32
         };
         let ccfg_gpu = ContactParamsGpu {
             n_verts: n,
