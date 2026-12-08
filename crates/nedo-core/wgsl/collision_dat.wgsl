@@ -245,6 +245,7 @@ fn eval_constraints_grad(
     if (c0 == c1) { return; }
 
     var g_acc = vec3<f32>(0.0);
+    var h_acc = 0.0;
     for (var k = c0; k < c1; k++) {
         let item = topo[hlay.off_vc_items + k];
         let kind = item >> 30u;
@@ -276,6 +277,7 @@ fn eval_constraints_grad(
                     g_a = (stiff * (len - rest_len) + damp * dot(vrel, dir)) * dir;
                 }
             }
+            h_acc = h_acc + stiff + damp * ccfg.inv_h;
             if (slot == 0u) {
                 g_acc = g_acc + g_a;
             } else {
@@ -333,6 +335,7 @@ fn eval_constraints_grad(
             else if (slot == 4u) { w = -wb.y; }
             else { w = -wb.z; }
             g_acc = g_acc + w * g_pa;
+            h_acc = h_acc + w * w * (stiff + damp * ccfg.inv_h);
         } else {
             // Compliant attachment: 2 vec4s at hlay.off_attach + idx * 2
             let base = hlay.off_attach + idx * 2u;
@@ -342,11 +345,14 @@ fn eval_constraints_grad(
             let stiff = a1.x * rf;
             if (stiff > 0.0) {
                 g_acc = g_acc + stiff * (pos[i].xyz - a0.xyz);
+                h_acc = h_acc + stiff;
             }
         }
     }
 
     vecs[i] = vec4<f32>(vecs[i].xyz + g_acc, vecs[i].w);
+    let yp = state_buf[3u * n + i];
+    state_buf[3u * n + i] = vec4<f32>(yp.xyz, yp.w + h_acc);
 }
 
 // ---------- Spatial-Hash Clear & Insert (cloth triangles for VT self-contact) ----------
@@ -687,6 +693,8 @@ fn apply_vt_contact_grad(
     if (pos[i].w <= 0.0 || (qx == 0 && qy == 0 && qz == 0)) { return; }
     let g = vec3<f32>(f32(qx), f32(qy), f32(qz)) * VT_GRAD_INV_SCALE;
     vecs[i] = vec4<f32>(vecs[i].xyz + g, vecs[i].w);
+    let yp = state_buf[3u * ccfg.n_verts + i];
+    state_buf[3u * ccfg.n_verts + i] = vec4<f32>(yp.xyz, yp.w + ccfg.cloth_k);
 }
 
 // ---------- Body Collider Spatial Hash + Contact Gradient (per cloth vertex) ----------
@@ -891,6 +899,9 @@ fn eval_body_contact_grad(
             g = g + c_friction_grad(rel_disp, best_n, ccfg.body_mu * load, ccfg.friction_eps_h);
         }
         vecs[i] = vec4<f32>(vecs[i].xyz + g, vecs[i].w);
+        let h_c = 0.5 * ccfg.body_k;
+        let yp = state_buf[3u * n + i];
+        state_buf[3u * n + i] = vec4<f32>(yp.xyz, yp.w + h_c);
     }
 }
 

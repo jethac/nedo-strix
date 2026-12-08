@@ -266,6 +266,7 @@ pub struct NedoSolver {
 
     // Network pipelines
     bg_net: wgpu::BindGroup,
+    bg_net_octs: Vec<wgpu::BindGroup>,
     pl_reduce: wgpu::ComputePipeline,
     pl_encode: wgpu::ComputePipeline,
     pl_update: wgpu::ComputePipeline,
@@ -278,6 +279,7 @@ pub struct NedoSolver {
     pl_reset_ref: wgpu::ComputePipeline,
     pl_eval_elem: wgpu::ComputePipeline,
     pl_propose: wgpu::ComputePipeline,
+    pl_propose_raw: wgpu::ComputePipeline,
     pl_accept: wgpu::ComputePipeline,
     pl_finish_vel: wgpu::ComputePipeline,
 
@@ -335,7 +337,7 @@ impl NedoSolver {
             graph_nbr_off,
             pool_scale,
             initial_log_scale: init_ls,
-            max_log_scale: -3.0, // max 0.05 m single-iter step guard
+            max_log_scale: -3.0, // max single-iter step guard
             _pad: 0,
         };
 
@@ -941,6 +943,27 @@ impl NedoSolver {
                 wgpu::BindGroupEntry { binding: 7, resource: pool_buf.as_entire_binding() },
             ],
         });
+        let bg_net_octs: Vec<wgpu::BindGroup> = (1..=8u32)
+            .map(|oct| {
+                let mut np = nedo_params;
+                np._pad = oct;
+                let buf = mk_uniform("nedo-params-oct", bytemuck::bytes_of(&np));
+                dev.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("bg-net-oct"),
+                    layout: &bgl_net,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: w_mat_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 2, resource: w_vec_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 3, resource: graph_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 4, resource: vecs_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 5, resource: hv_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 6, resource: meta_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 7, resource: pool_buf.as_entire_binding() },
+                    ],
+                })
+            })
+            .collect();
         let pl_reduce = mk_pl("nedo_reduce", &pl_lay_net, &net_mod, "nedo_reduce");
         let (pl_encode, pl_update) = if use_wmma {
             let ep = [wgpu::PassthroughShaderEntryPoint {
@@ -1015,6 +1038,7 @@ impl NedoSolver {
         let pl_reset_ref = mk_pl("reset_reference", &pl_lay_phys, &phys_mod, "reset_reference");
         let pl_eval_elem = mk_pl("eval_grad_elements", &pl_lay_phys, &phys_mod, "eval_grad_elements");
         let pl_propose = mk_pl("propose_step", &pl_lay_phys, &phys_mod, "propose_step");
+        let pl_propose_raw = mk_pl("propose_raw", &pl_lay_phys, &phys_mod, "propose_raw");
         let pl_accept = mk_pl("accept_step", &pl_lay_phys, &phys_mod, "accept_step");
         let pl_finish_vel = mk_pl("finish_velocity", &pl_lay_phys, &phys_mod, "finish_velocity");
 
@@ -1128,6 +1152,7 @@ impl NedoSolver {
             pcfg_buf,
             ccfg_buf,
             bg_net,
+            bg_net_octs,
             pl_reduce,
             pl_encode,
             pl_update,
@@ -1138,6 +1163,7 @@ impl NedoSolver {
             pl_reset_ref,
             pl_eval_elem,
             pl_propose,
+            pl_propose_raw,
             pl_accept,
             pl_finish_vel,
             bg_col,
@@ -1338,17 +1364,18 @@ impl NedoSolver {
         if !self.cfg.enable_dat {
             return;
         }
-        let has_any = (self.cfg.self_contact && self.n_tris > 0) || self.n_col_tris > 0;
-        if !has_any {
+        let body_active = self.n_col_tris > 0;
+        let self_active = self.cfg.self_contact && self.n_tris > 0;
+        if !body_active && !self_active {
             return;
         }
         pass.set_bind_group(0, &self.bg_col, &[]);
-        if self.n_col_tris > 0 {
+        if body_active {
             let (vx, vy) = dispatch_2d(self.n_verts.div_ceil(64));
             pass.set_pipeline(&self.pl_dat_col);
             pass.dispatch_workgroups(vx, vy, 1);
         }
-        if self.cfg.self_contact && self.n_tris > 0 {
+        if self_active {
             let (px, py) = dispatch_2d(self.max_vt_pairs.div_ceil(64));
             pass.set_pipeline(&self.pl_dat_vt);
             pass.dispatch_workgroups(px, py, 1);
@@ -1357,10 +1384,10 @@ impl NedoSolver {
                 pass.set_pipeline(&self.pl_dat_ee);
                 pass.dispatch_workgroups(epx, epy, 1);
             }
+            let (vx, vy) = dispatch_2d(self.n_verts.div_ceil(64));
+            pass.set_pipeline(&self.pl_dat_apply);
+            pass.dispatch_workgroups(vx, vy, 1);
         }
-        let (vx, vy) = dispatch_2d(self.n_verts.div_ceil(64));
-        pass.set_pipeline(&self.pl_dat_apply);
-        pass.dispatch_workgroups(vx, vy, 1);
     }
 
     /// Runs ONE pure network forward + propose + accept step on pre-uploaded `vecs[0..N]` gradients
@@ -1396,7 +1423,7 @@ impl NedoSolver {
             pass.dispatch_workgroups(1, 1, 1);
 
             pass.set_bind_group(0, &self.bg_phys, &[]);
-            pass.set_pipeline(&self.pl_propose);
+            pass.set_pipeline(&self.pl_propose_raw);
             pass.dispatch_workgroups(vx, vy, 1);
             pass.set_pipeline(&self.pl_accept);
             pass.dispatch_workgroups(vx, vy, 1);
@@ -1491,16 +1518,19 @@ impl NedoSolver {
                     pass.dispatch_workgroups(vx, vy, 1);
                     self.record_extra_grads(&mut pass, vx, vy);
 
-                    // 2. 4-stage fused NeDO GNN forward pass
+                    // 2. Reflection-equivariant 4-stage fused NeDO GNN forward pass
                     pass.set_bind_group(0, &self.bg_net, &[]);
                     pass.set_pipeline(&self.pl_reduce);
                     pass.dispatch_workgroups(self.n_parts, 1, 1);
-                    pass.set_pipeline(&self.pl_encode);
-                    pass.dispatch_workgroups(tx, ty, 1);
-                    pass.set_pipeline(&self.pl_update);
-                    pass.dispatch_workgroups(tx, ty, 1);
-                    pass.set_pipeline(&self.pl_scale);
-                    pass.dispatch_workgroups(1, 1, 1);
+                    for bg_oct in &self.bg_net_octs {
+                        pass.set_bind_group(0, bg_oct, &[]);
+                        pass.set_pipeline(&self.pl_encode);
+                        pass.dispatch_workgroups(tx, ty, 1);
+                        pass.set_pipeline(&self.pl_update);
+                        pass.dispatch_workgroups(tx, ty, 1);
+                        pass.set_pipeline(&self.pl_scale);
+                        pass.dispatch_workgroups(1, 1, 1);
+                    }
 
                     // 3. Propose + DAT truncation + accept history
                     pass.set_bind_group(0, &self.bg_phys, &[]);
@@ -1622,21 +1652,23 @@ impl NedoSolver {
                 p.set_pipeline(&self.pl_reduce);
                 p.dispatch_workgroups(self.n_parts, 1, 1);
             });
-            timed("encode", &mut enc, &|p| {
-                p.set_bind_group(0, &self.bg_net, &[]);
-                p.set_pipeline(&self.pl_encode);
-                p.dispatch_workgroups(tx, ty, 1);
-            });
-            timed("update", &mut enc, &|p| {
-                p.set_bind_group(0, &self.bg_net, &[]);
-                p.set_pipeline(&self.pl_update);
-                p.dispatch_workgroups(tx, ty, 1);
-            });
-            timed("scale", &mut enc, &|p| {
-                p.set_bind_group(0, &self.bg_net, &[]);
-                p.set_pipeline(&self.pl_scale);
-                p.dispatch_workgroups(1, 1, 1);
-            });
+            for bg_oct in &self.bg_net_octs {
+                timed("encode", &mut enc, &|p| {
+                    p.set_bind_group(0, bg_oct, &[]);
+                    p.set_pipeline(&self.pl_encode);
+                    p.dispatch_workgroups(tx, ty, 1);
+                });
+                timed("update", &mut enc, &|p| {
+                    p.set_bind_group(0, bg_oct, &[]);
+                    p.set_pipeline(&self.pl_update);
+                    p.dispatch_workgroups(tx, ty, 1);
+                });
+                timed("scale", &mut enc, &|p| {
+                    p.set_bind_group(0, bg_oct, &[]);
+                    p.set_pipeline(&self.pl_scale);
+                    p.dispatch_workgroups(1, 1, 1);
+                });
+            }
             timed("propose", &mut enc, &|p| {
                 p.set_bind_group(0, &self.bg_phys, &[]);
                 p.set_pipeline(&self.pl_propose);

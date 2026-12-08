@@ -160,9 +160,18 @@ void main() {
         if (v < n) {
             vec4 raw4 = vecs[n + v];
             bool is_free = raw4.w > 0.5;
-            vec3 raw = raw4.xyz;
-            vec3 lg = is_free ? vecs[2u * n + v].xyz : vec3(0.0);
-            vec3 lu = is_free ? vecs[3u * n + v].xyz : vec3(0.0);
+            vec3 sgn = vec3(1.0);
+            if (params._pad != 0u) {
+                uint oct = params._pad - 1u;
+                sgn = vec3(
+                    ((oct & 1u) != 0u) ? -1.0 : 1.0,
+                    ((oct & 2u) != 0u) ? -1.0 : 1.0,
+                    ((oct & 4u) != 0u) ? -1.0 : 1.0
+                );
+            }
+            vec3 raw = raw4.xyz * sgn;
+            vec3 lg = is_free ? (vecs[2u * n + v].xyz * sgn) : vec3(0.0);
+            vec3 lu = is_free ? (vecs[3u * n + v].xyz * sgn) : vec3(0.0);
             smem_in[base + 0u] = float16_t(soft_clip(raw.x / rms));
             smem_in[base + 1u] = float16_t(soft_clip(raw.y / rms));
             smem_in[base + 2u] = float16_t(soft_clip(raw.z / rms));

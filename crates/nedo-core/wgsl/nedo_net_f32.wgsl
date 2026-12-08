@@ -227,6 +227,15 @@ fn nedo_encode(
 
     if (tid < NEDO_G) {
         let g = tid; let rms = smem_rms; let stp = smem_step;
+        var sgn = vec3<f32>(1.0);
+        if (params._pad != 0u) {
+            let oct = params._pad - 1u;
+            sgn = vec3<f32>(
+                select(1.0, -1.0, (oct & 1u) != 0u),
+                select(1.0, -1.0, (oct & 2u) != 0u),
+                select(1.0, -1.0, (oct & 4u) != 0u),
+            );
+        }
         var f = array<vec4<f32>, 9>(
             vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0),
             vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0),
@@ -237,9 +246,9 @@ fn nedo_encode(
             if (v < n) {
                 let raw4 = vecs[n + v];
                 let is_free = raw4.w > 0.5;
-                let raw = raw4.xyz;
-                let lg = select(vec3<f32>(0.0), vecs[2u * n + v].xyz, is_free);
-                let lu = select(vec3<f32>(0.0), vecs[3u * n + v].xyz, is_free);
+                let raw = raw4.xyz * sgn;
+                let lg = select(vec3<f32>(0.0), vecs[2u * n + v].xyz * sgn, is_free);
+                let lu = select(vec3<f32>(0.0), vecs[3u * n + v].xyz * sgn, is_free);
                 f[0][l] = soft_clip(raw.x / rms); f[1][l] = soft_clip(raw.y / rms); f[2][l] = soft_clip(raw.z / rms);
                 f[3][l] = soft_clip(lg.x / rms);  f[4][l] = soft_clip(lg.y / rms);  f[5][l] = soft_clip(lg.z / rms);
                 f[6][l] = soft_clip(lu.x / stp.x); f[7][l] = soft_clip(lu.y / stp.y); f[8][l] = soft_clip(lu.z / stp.z);
@@ -406,7 +415,23 @@ fn nedo_update(
         let v = v0 + tid;
         if (v < n) {
             let g = tid >> 2u; let l = tid & 3u;
-            vecs[4u * n + v] = vec4<f32>(smem_r0[g * 3u][l], smem_r0[g * 3u + 1u][l], smem_r0[g * 3u + 2u][l], 0.0);
+            var d = vec3<f32>(smem_r0[g * 3u][l], smem_r0[g * 3u + 1u][l], smem_r0[g * 3u + 2u][l]);
+            if (params._pad == 0u) {
+                vecs[4u * n + v] = vec4<f32>(d, 0.0);
+            } else {
+                let oct = params._pad - 1u;
+                let sgn = vec3<f32>(
+                    select(1.0, -1.0, (oct & 1u) != 0u),
+                    select(1.0, -1.0, (oct & 2u) != 0u),
+                    select(1.0, -1.0, (oct & 4u) != 0u),
+                );
+                d = d * sgn * 0.125;
+                if (oct == 0u) {
+                    vecs[4u * n + v] = vec4<f32>(d, 0.0);
+                } else {
+                    vecs[4u * n + v] = vec4<f32>(vecs[4u * n + v].xyz + d, 0.0);
+                }
+            }
         }
     }
 }
@@ -416,6 +441,9 @@ fn nedo_scale_step(@builtin(local_invocation_index) tid: u32) {
     var acc = 0.0;
     for (var b = 0u; b < NEDO_POOL_BUCKETS; b++) {
         acc = acc + f32(atomicLoad(&pool[b * NEDO_W + tid]));
+        if (params._pad != 0u) {
+            atomicStore(&pool[b * NEDO_W + tid], 0i);
+        }
     }
     let denom = max(f32(params.n_verts), 1.0) * params.pool_scale;
     smem_s1[tid] = acc / denom;
@@ -428,6 +456,25 @@ fn nedo_scale_step(@builtin(local_invocation_index) tid: u32) {
         var s = w_vec[OFF_BS2 + tid];
         for (var k = 0u; k < NEDO_W; k++) { s = fma(smem_s2[k], w_f32[OFF_WS2 + k * 16u + tid], s); }
         let ctrl = 2.0 * safe_tanh(s * 0.5) - 1.0;
-        nedo_meta[META_LOG_SCALE + tid] = clamp(nedo_meta[META_LOG_SCALE + tid] + ctrl, NEDO_MIN_LOG_SCALE, params.max_log_scale);
+        if (params._pad == 0u) {
+            nedo_meta[META_LOG_SCALE + tid] = clamp(nedo_meta[META_LOG_SCALE + tid] + ctrl, NEDO_MIN_LOG_SCALE, params.max_log_scale);
+        } else {
+            smem_s1[tid] = ctrl;
+        }
+    }
+    workgroupBarrier();
+    if (params._pad != 0u && tid == 0u) {
+        let c_iso = (smem_s1[0] + smem_s1[1] + smem_s1[2]) * (1.0 / 3.0) * 0.125;
+        let oct = params._pad - 1u;
+        let acc_c = select(nedo_meta[195u] + c_iso, c_iso, oct == 0u);
+        if (oct == 7u) {
+            let final_ls = clamp(nedo_meta[META_LOG_SCALE] + acc_c, NEDO_MIN_LOG_SCALE, params.max_log_scale);
+            nedo_meta[META_LOG_SCALE] = final_ls;
+            nedo_meta[META_LOG_SCALE + 1u] = final_ls;
+            nedo_meta[META_LOG_SCALE + 2u] = final_ls;
+            nedo_meta[195u] = 0.0;
+        } else {
+            nedo_meta[195u] = acc_c;
+        }
     }
 }

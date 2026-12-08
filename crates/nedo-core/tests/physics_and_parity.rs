@@ -725,3 +725,144 @@ fn ramped_constraints_step_many_matches_single_step_trajectory() {
         "ramped chunking diverged from per-step trajectory: max_diff={max_diff:.3e}m"
     );
 }
+
+#[test]
+fn symmetric_seams_and_collider_preserve_lateral_symmetry() {
+    let gpu = NedoGpu::new_headless().expect("GPU adapter");
+    let (nx, ny) = (12usize, 20usize);
+    let (w, h, gap) = (0.20, 0.40, 0.08);
+    let mut positions = Vec::with_capacity(2 * nx * ny);
+    let mut uv = Vec::with_capacity(2 * nx * ny);
+    let mut tris = Vec::new();
+
+    for side in 0..2 {
+        let base = (side * nx * ny) as u32;
+        for j in 0..ny {
+            for i in 0..nx {
+                let u = i as f64 / (nx - 1) as f64 * w;
+                let v = j as f64 / (ny - 1) as f64 * h;
+                let x = if side == 0 {
+                    -0.5 * gap - w + u
+                } else {
+                    0.5 * gap + w - u
+                };
+                positions.push([x, 0.20 - v, 0.25]);
+                uv.push([u, v]);
+            }
+        }
+        for j in 0..ny - 1 {
+            for i in 0..nx - 1 {
+                let a = base + (j * nx + i) as u32;
+                let b = a + 1;
+                let c = a + nx as u32;
+                let d = c + 1;
+                if side == 0 {
+                    tris.push([a, c, b]);
+                    tris.push([b, c, d]);
+                } else {
+                    tris.push([a, b, c]);
+                    tris.push([b, d, c]);
+                }
+            }
+        }
+    }
+
+    let half = nx * ny;
+    let mut seams = Vec::new();
+    for j in 0..ny - 1 {
+        let la0 = (j * nx + (nx - 1)) as u32;
+        let la1 = ((j + 1) * nx + (nx - 1)) as u32;
+        let la_in = (j * nx + (nx - 2)) as u32;
+        let rb0 = half as u32 + la0;
+        let rb1 = half as u32 + la1;
+        let rb_in = half as u32 + la_in;
+        for &w_b in &[0.25, 0.75] {
+            seams.push(SeamSample {
+                tri_a: [la0, la1, la_in],
+                bary_a: [1.0 - w_b, w_b, 0.0],
+                tri_b: [rb0, rb1, rb_in],
+                bary_b: [1.0 - w_b, w_b, 0.0],
+                rest_len: 0.0,
+                stiffness: 5000.0,
+                damping: 1.5,
+                ramp_start: 0.0,
+                ramp_duration: 0.25,
+            });
+        }
+    }
+
+    let n = positions.len();
+    let masses = lumped_cloth_masses(n, &tris, &uv, 0.2);
+    let mut mat = ClothMaterial::orthotropic(3000.0, 3000.0, 600.0, 3000.0);
+    mat.bend_warp = 1e-3;
+    mat.bend_weft = 1e-3;
+    mat.bend_bias = 1e-3;
+
+    let mut sphere = build_sphere(0.12, 12, 24);
+    for p in &mut sphere.positions {
+        p[2] += 0.12;
+    }
+    sphere.prev_positions = sphere.positions.clone();
+    sphere.radius = 0.004;
+    sphere.stiffness = 2000.0;
+    sphere.friction = 0.4;
+
+    let prob = Problem {
+        positions,
+        velocities: vec![[0.0; 3]; n],
+        masses,
+        pinned: vec![false; n],
+        uv,
+        tri_material: vec![0; tris.len()],
+        tris,
+        materials: vec![mat],
+        seams,
+        colliders: vec![sphere],
+        ..Default::default()
+    };
+
+    let cfg = SimConfig {
+        dt: 1.0 / 240.0,
+        iterations: 16,
+        gravity: [0.0, -9.81, 0.0],
+        damping_rate: 2.0,
+        self_contact: true,
+        enable_dat: true,
+        ..Default::default()
+    };
+    let mut solver = NedoSolver::new(gpu, &prob, cfg).expect("solver");
+    solver.step_many(60);
+
+    let st = solver.read_stats().expect("stats");
+    assert_eq!(st.nonfinite, 0);
+    let pos = solver.read_positions().expect("pos");
+    let vel = solver.read_velocities().expect("vel");
+
+    let mean_x: f64 = pos.iter().map(|p| p[0] as f64).sum::<f64>() / n as f64;
+    let mut pos_asym = 0.0f64;
+    for i in 0..half {
+        let a = pos[i];
+        let b = pos[half + i];
+        pos_asym = pos_asym
+            .max(((a[0] + b[0]) as f64).abs())
+            .max(((a[1] - b[1]) as f64).abs())
+            .max(((a[2] - b[2]) as f64).abs());
+    }
+    let max_speed = vel
+        .iter()
+        .map(|v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt())
+        .fold(0.0f32, f32::max);
+
+    assert!(
+        mean_x.abs() < 5e-4,
+        "lateral centroid drifted on symmetric setup: mean_x={mean_x:.3e}m"
+    );
+    assert!(
+        pos_asym < 1e-3,
+        "left-right mirror symmetry broken: pos_asym={pos_asym:.3e}m"
+    );
+    assert!(
+        max_speed < 6.0,
+        "unexpected velocity spike on stiff symmetric seams: max_speed={max_speed:.2}m/s"
+    );
+}

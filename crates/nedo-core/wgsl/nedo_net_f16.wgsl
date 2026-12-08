@@ -310,9 +310,18 @@ fn nedo_encode(
             if (v < n) {
                 let raw4 = vecs[n + v];
                 let is_free = raw4.w > 0.5;
-                let raw = raw4.xyz;
-                let lg = select(vec3<f32>(0.0), vecs[2u * n + v].xyz, is_free);
-                let lu = select(vec3<f32>(0.0), vecs[3u * n + v].xyz, is_free);
+                var sgn = vec3<f32>(1.0);
+                if (params._pad != 0u) {
+                    let oct = params._pad - 1u;
+                    sgn = vec3<f32>(
+                        select(1.0, -1.0, (oct & 1u) != 0u),
+                        select(1.0, -1.0, (oct & 2u) != 0u),
+                        select(1.0, -1.0, (oct & 4u) != 0u),
+                    );
+                }
+                let raw = raw4.xyz * sgn;
+                let lg = select(vec3<f32>(0.0), vecs[2u * n + v].xyz * sgn, is_free);
+                let lu = select(vec3<f32>(0.0), vecs[3u * n + v].xyz * sgn, is_free);
                 f[0][l] = soft_clip(raw.x / rms);
                 f[1][l] = soft_clip(raw.y / rms);
                 f[2][l] = soft_clip(raw.z / rms);
@@ -597,12 +606,27 @@ fn nedo_update(
         if (v < n) {
             let g = tid >> 2u;
             let l = tid & 3u;
-            vecs[4u * n + v] = vec4<f32>(
+            var d = vec3<f32>(
                 smem_dir[g * 3u + 0u][l],
                 smem_dir[g * 3u + 1u][l],
                 smem_dir[g * 3u + 2u][l],
-                0.0,
             );
+            if (params._pad == 0u) {
+                vecs[4u * n + v] = vec4<f32>(d, 0.0);
+            } else {
+                let oct = params._pad - 1u;
+                let sgn = vec3<f32>(
+                    select(1.0, -1.0, (oct & 1u) != 0u),
+                    select(1.0, -1.0, (oct & 2u) != 0u),
+                    select(1.0, -1.0, (oct & 4u) != 0u),
+                );
+                d = d * sgn * 0.125;
+                if (oct == 0u) {
+                    vecs[4u * n + v] = vec4<f32>(d, 0.0);
+                } else {
+                    vecs[4u * n + v] = vec4<f32>(vecs[4u * n + v].xyz + d, 0.0);
+                }
+            }
         }
     }
 }
@@ -617,6 +641,9 @@ fn nedo_scale_step(@builtin(local_invocation_index) tid: u32) {
     var acc = 0.0;
     for (var b = 0u; b < NEDO_POOL_BUCKETS; b++) {
         acc = acc + f32(atomicLoad(&pool[b * NEDO_W + tid]));
+        if (params._pad != 0u) {
+            atomicStore(&pool[b * NEDO_W + tid], 0i);
+        }
     }
     let denom = max(f32(params.n_verts), 1.0) * params.pool_scale;
     smem_sc_pool[tid] = acc / denom;
@@ -635,7 +662,26 @@ fn nedo_scale_step(@builtin(local_invocation_index) tid: u32) {
             s = fma(smem_sc_hid[k], f32(w_f16[OFF_WS2 + k * 16u + tid]), s);
         }
         let ctrl = 2.0 * safe_tanh(s * 0.5) - 1.0;
-        let old_ls = nedo_meta[META_LOG_SCALE + tid];
-        nedo_meta[META_LOG_SCALE + tid] = clamp(old_ls + ctrl, NEDO_MIN_LOG_SCALE, params.max_log_scale);
+        if (params._pad == 0u) {
+            let old_ls = nedo_meta[META_LOG_SCALE + tid];
+            nedo_meta[META_LOG_SCALE + tid] = clamp(old_ls + ctrl, NEDO_MIN_LOG_SCALE, params.max_log_scale);
+        } else {
+            smem_sc_pool[tid] = ctrl;
+        }
+    }
+    workgroupBarrier();
+    if (params._pad != 0u && tid == 0u) {
+        let c_iso = (smem_sc_pool[0] + smem_sc_pool[1] + smem_sc_pool[2]) * (1.0 / 3.0) * 0.125;
+        let oct = params._pad - 1u;
+        let acc_c = select(nedo_meta[195u] + c_iso, c_iso, oct == 0u);
+        if (oct == 7u) {
+            let final_ls = clamp(nedo_meta[META_LOG_SCALE] + acc_c, NEDO_MIN_LOG_SCALE, params.max_log_scale);
+            nedo_meta[META_LOG_SCALE] = final_ls;
+            nedo_meta[META_LOG_SCALE + 1u] = final_ls;
+            nedo_meta[META_LOG_SCALE + 2u] = final_ls;
+            nedo_meta[195u] = 0.0;
+        } else {
+            nedo_meta[195u] = acc_c;
+        }
     }
 }
