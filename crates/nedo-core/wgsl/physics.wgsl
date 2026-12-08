@@ -30,8 +30,8 @@ struct PhysConfig {
     friction_eps: f32,
     max_log_scale: f32,
     initial_log_scale: f32,
-    _pad0: u32,
-    _pad1: u32,
+    use_neural_dir: u32,
+    off_color_verts: u32,
     _pad2: u32,
     off_vt_off: u32,
     off_vt_items: u32,
@@ -48,6 +48,7 @@ struct TriData {
     dm_inv: vec4<f32>,   // row-major 2x2 rest inverse (m00, m01, m10, m11)
     c2d: vec4<f32>,      // (c11, c22, c12, c66) N/m
     params: vec4<f32>,   // (area, kappa, buck_warp, buck_weft)
+    press_ramp: vec4<f32>, // (pressure_pa, ramp_start_s, ramp_duration_s, 0.0)
 }
 
 struct HingeData {
@@ -86,7 +87,7 @@ const NEDO_MIN_LOG_SCALE: f32 = -20.0;
 
 @group(0) @binding(0) var<uniform> pcfg: PhysConfig;
 @group(0) @binding(1) var<storage, read_write> pos: array<vec4<f32>>;
-// state_buf layout (7 * N vec4): [0]=xt, [1]=xref, [2]=vel, [3]=y_pred, [4]=dx, [5]=(Hxx,Hyy,Hzz,Hxy), [6]=(Hxz,Hyz,0,0)
+// state_buf layout (9 * N vec4): [0]=xt, [1]=xref, [2]=vel, [3]=y_pred, [4]=dx, [5]=(Hxx,Hyy,Hzz,Hxy), [6]=(Hxz,Hyz,0,0), [7]=cheb_dx_k, [8]=cheb_dx_km1
 @group(0) @binding(2) var<storage, read_write> state_buf: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> vecs: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read> tris: array<TriData>;
@@ -111,6 +112,8 @@ fn begin_step(
     state_buf[i] = x;            // xt
     state_buf[n + i] = x;        // xref
     state_buf[4u * n + i] = vec4<f32>(0.0); // dx
+    state_buf[7u * n + i] = vec4<f32>(0.0); // cheb_dx_k
+    state_buf[8u * n + i] = vec4<f32>(0.0); // cheb_dx_km1
     vecs[2u * n + i] = vec4<f32>(0.0);      // reset last_grad per time step
     vecs[3u * n + i] = vec4<f32>(0.0);      // reset last_upd per time step
     if (i == 0u) {
@@ -133,6 +136,8 @@ fn predict(
     if (x0.w <= 0.0) {
         state_buf[3u * n + i] = vec4<f32>(x0.xyz, 0.0);
         state_buf[4u * n + i] = vec4<f32>(0.0);
+        state_buf[7u * n + i] = vec4<f32>(0.0);
+        state_buf[8u * n + i] = vec4<f32>(0.0);
         return;
     }
     let v = state_buf[2u * n + i].xyz * pcfg.vel_damp;
@@ -142,6 +147,8 @@ fn predict(
     let dx = y - xr;
     state_buf[3u * n + i] = vec4<f32>(y, 0.0);
     state_buf[4u * n + i] = vec4<f32>(dx, 0.0);
+    state_buf[7u * n + i] = vec4<f32>(dx, 0.0);
+    state_buf[8u * n + i] = vec4<f32>(dx, 0.0);
     pos[i] = vec4<f32>(xr + dx, x0.w);
 }
 
@@ -155,6 +162,8 @@ fn reset_reference(
     if (i >= n) { return; }
     state_buf[n + i] = pos[i];
     state_buf[4u * n + i] = vec4<f32>(0.0);
+    state_buf[7u * n + i] = vec4<f32>(0.0);
+    state_buf[8u * n + i] = vec4<f32>(0.0);
 }
 
 fn add_hess_rank1(
@@ -166,6 +175,29 @@ fn add_hess_rank1(
     if (w <= 0.0) { return; }
     *h_diag = *h_diag + w * (v * v);
     *h_off = *h_off + w * vec3<f32>(v.x * v.y, v.x * v.z, v.y * v.z);
+}
+
+fn add_hess_sym(
+    h_diag: ptr<function, vec3<f32>>,
+    h_off: ptr<function, vec3<f32>>,
+    w: f32,
+    a: vec3<f32>,
+    b: vec3<f32>,
+) {
+    if (w == 0.0) { return; }
+    *h_diag = *h_diag + (2.0 * w) * (a * b);
+    *h_off = *h_off + w * vec3<f32>(
+        a.x * b.y + a.y * b.x,
+        a.x * b.z + a.z * b.x,
+        a.y * b.z + a.z * b.y,
+    );
+}
+
+fn phys_ramp(t: f32, start: f32, dur: f32) -> f32 {
+    if (start < 0.0) { return 1.0; }
+    if (t < start) { return 0.0; }
+    if (dur <= 0.0) { return 1.0; }
+    return clamp((t - start) / dur, 0.0, 1.0);
 }
 
 // Orthotropic C2D Green-Lagrange plane-stress membrane gradient + Choi-Ko post-buckling + Rayleigh damping.
@@ -184,84 +216,107 @@ fn membrane_grad(
     let f0 = e1 * dm.x + e2 * dm.z;
     let f1 = e1 * dm.y + e2 * dm.w;
 
-    // Green-Lagrange strain E = 0.5 * (F^T F - I)
-    let e00 = 0.5 * (dot(f0, f0) - 1.0);
-    let e11 = 0.5 * (dot(f1, f1) - 1.0);
-    let e01 = 0.5 * dot(f0, f1);
+    // Green-Lagrange strain (Voigt: e0 = E11, e1 = E22, e2 = 2*E12)
+    let e0 = 0.5 * (dot(f0, f0) - 1.0);
+    let e1_s = 0.5 * (dot(f1, f1) - 1.0);
+    let e2_s = dot(f0, f1);
 
     // Choi-Ko post-buckling compressive modulus scaling
-    let bw = select(1.0, t.params.z, e00 < 0.0);
-    let bv = select(1.0, t.params.w, e11 < 0.0);
+    let bw = select(1.0, clamp(t.params.z, 0.05, 1.0), e0 < 0.0);
+    let bv = select(1.0, clamp(t.params.w, 0.05, 1.0), e1_s < 0.0);
     let b12 = sqrt(bw * bv);
     let c11 = t.c2d.x * bw;
     let c22 = t.c2d.y * bv;
     let c12 = t.c2d.z * b12;
     let c66 = t.c2d.w;
 
-    // Second Piola-Kirchhoff stress S
-    let s00 = c11 * e00 + c12 * e11;
-    let s11 = c12 * e00 + c22 * e11;
-    let s01 = 2.0 * c66 * e01;
+    // Second Piola-Kirchhoff stress resultants S
+    let s0 = c11 * e0 + c12 * e1_s;
+    let s1 = c12 * e0 + c22 * e1_s;
+    let s2 = c66 * e2_s;
 
-    // First Piola-Kirchhoff stress P = F * S
-    var p0 = f0 * s00 + f1 * s01;
-    var p1 = f0 * s01 + f1 * s11;
+    var w = vec2<f32>(-(dm.x + dm.z), -(dm.y + dm.w));
+    if (corner == 1u) {
+        w = vec2<f32>(dm.x, dm.y);
+    } else if (corner == 2u) {
+        w = vec2<f32>(dm.z, dm.w);
+    }
 
-    // Rayleigh membrane damping: S_d = kappa * (F^T dF/dt + dF^T/dt F) / 2
+    let g0 = w.x * f0;
+    let g1 = w.y * f1;
+    let g2 = w.x * f1 + w.y * f0;
+    let area = t.params.x;
+    var g = area * (s0 * g0 + s1 * g1 + s2 * g2);
+
+    // Exact PSD material Hessian + normal-floored geometric stiffness
+    add_hess_rank1(h_diag, h_off, area * c11, g0);
+    add_hess_rank1(h_diag, h_off, area * c22, g1);
+    add_hess_sym(h_diag, h_off, area * c12, g0, g1);
+    add_hess_rank1(h_diag, h_off, area * c66, g2);
+
+    let sw = s0 * w.x * w.x + s1 * w.y * w.y + 2.0 * s2 * w.x * w.y;
+    let abs_sw = abs(sw);
+    let sw_n = max(abs_sw, c66 * (w.x * w.x + w.y * w.y));
+    let fnrm = cross(f0, f1);
+    let nl = length(fnrm);
+    if (nl > 1.0e-10) {
+        let nh = fnrm / nl;
+        *h_diag = *h_diag + vec3<f32>(area * abs_sw);
+        add_hess_rank1(h_diag, h_off, area * max(sw_n - abs_sw, 0.0), nh);
+    } else {
+        *h_diag = *h_diag + vec3<f32>(area * sw_n);
+    }
+
+    // Strain-rate Rayleigh membrane damping: R = (kappa * A / 2) ||dC/dt||_F^2
     let kappa = t.params.y;
     if (kappa > 0.0) {
         let xt0 = state_buf[t.idx.x].xyz;
         let xt1 = state_buf[t.idx.y].xyz;
         let xt2 = state_buf[t.idx.z].xyz;
-        let de1 = (x1 - xt1) - (x0 - xt0);
-        let de2 = (x2 - xt2) - (x0 - xt0);
-        let df0 = (de1 * dm.x + de2 * dm.z) * pcfg.inv_h;
-        let df1 = (de1 * dm.y + de2 * dm.w) * pcfg.inv_h;
-        let ed00 = dot(f0, df0);
-        let ed11 = dot(f1, df1);
-        let ed01 = 0.5 * (dot(f0, df1) + dot(f1, df0));
-        p0 = p0 + kappa * (f0 * ed00 + f1 * ed01);
-        p1 = p1 + kappa * (f0 * ed01 + f1 * ed11);
+        let et1 = xt1 - xt0;
+        let et2 = xt2 - xt0;
+        let ft0 = et1 * dm.x + et2 * dm.z;
+        let ft1 = et1 * dm.y + et2 * dm.w;
+        let r00 = (dot(f0, f0) - dot(ft0, ft0)) * pcfg.inv_h;
+        let r11 = (dot(f1, f1) - dot(ft1, ft1)) * pcfg.inv_h;
+        let r01 = (dot(f0, f1) - dot(ft0, ft1)) * pcfg.inv_h;
+        let d00 = 2.0 * g0;
+        let d11 = 2.0 * g1;
+        let ka = kappa * area;
+        g = g + ka * (r00 * d00 + r11 * d11 + 2.0 * r01 * g2);
+        let kah = ka * pcfg.inv_h;
+        add_hess_rank1(h_diag, h_off, kah, d00);
+        add_hess_rank1(h_diag, h_off, kah, d11);
+        add_hess_rank1(h_diag, h_off, 2.0 * kah, g2);
     }
 
-    let area = t.params.x;
-    var b_vec = vec2<f32>(-(dm.x + dm.z), -(dm.y + dm.w));
-    var g = -area * (p0 * (dm.x + dm.z) + p1 * (dm.y + dm.w));
-    if (corner == 1u) {
-        b_vec = vec2<f32>(dm.x, dm.y);
-        g = area * (p0 * dm.x + p1 * dm.y);
-    } else if (corner == 2u) {
-        b_vec = vec2<f32>(dm.z, dm.w);
-        g = area * (p0 * dm.z + p1 * dm.w);
-    }
-    let stretch_sq = max(1.0, max(dot(f0, f0), dot(f1, f1)));
-    let abx2 = min(area * b_vec.x * b_vec.x, 1.5);
-    let aby2 = min(area * b_vec.y * b_vec.y, 1.5);
-    let k_mem = (c11 * stretch_sq + c66 + kappa * pcfg.inv_h) * abx2
-        + (c22 * stretch_sq + c66 + kappa * pcfg.inv_h) * aby2
-        + max(max(s00, s11), 0.0) * (abx2 + aby2);
-    let bb_sq = dot(b_vec, b_vec);
-    let b_cap = select(1.0, sqrt(1.5 / max(area * bb_sq, 1.0e-12)), area * bb_sq > 1.5);
-    let be = b_vec * b_cap;
-    let vu = be.x * f0;
-    let vv = be.y * f1;
-    let vs = be.y * f0 + be.x * f1;
-    let kd = kappa * pcfg.inv_h;
-    add_hess_rank1(h_diag, h_off, 0.50 * area * (c11 + kd), vu);
-    add_hess_rank1(h_diag, h_off, 0.50 * area * (c22 + kd), vv);
-    add_hess_rank1(h_diag, h_off, 0.50 * area * (c66 + 0.5 * kd), vs);
-    let geom_s = area * max(max(s00, s11), 0.0) * dot(be, be);
-    *h_diag = *h_diag + vec3<f32>(0.5 * geom_s + 0.20 * max(k_mem, 0.0));
-    // Optional normal pressure load (Pa) stored as f32 bits in t.idx.w:
+    // Optional normal pressure load (Pa) with optional activation ramp:
     // Force per corner = (pressure / 6) * (e1 x e2); gradient = -force.
-    let press = bitcast<f32>(t.idx.w);
+    let press = t.press_ramp.x;
     if (press != 0.0) {
-        g = g - (press * (1.0 / 6.0)) * cross(e1, e2);
+        let rf = phys_ramp(pcfg.time_s, t.press_ramp.y, t.press_ramp.z);
+        if (rf > 0.0) {
+            g = g - (press * rf * (1.0 / 6.0)) * cross(e1, e2);
+        }
     }
     return g;
 }
 
-// Discrete dihedral hinge bending gradient (Bridson / Tamstorf-Grinspun).
+const HINGE_EPS: f32 = 1.0e-6;
+const PI_F: f32 = 3.14159265358979;
+const TWO_PI_F: f32 = 6.28318530717959;
+
+fn wrap_angle(a: f32) -> f32 {
+    var r = a - round(a / TWO_PI_F) * TWO_PI_F;
+    if (r > PI_F) {
+        r = r - TWO_PI_F;
+    } else if (r <= -PI_F) {
+        r = r + TWO_PI_F;
+    }
+    return r;
+}
+
+// Discrete dihedral hinge bending gradient + exact Gauss-Newton Hessian (Bridson / Tamstorf-Grinspun).
 fn hinge_grad(
     hg: HingeData,
     slot: u32,
@@ -269,78 +324,62 @@ fn hinge_grad(
     h_off: ptr<function, vec3<f32>>,
 ) -> vec3<f32> {
     let kb = hg.params.z;
-    if (kb <= 0.0) { return vec3<f32>(0.0); }
+    let kappa_b = hg.params.w;
+    if (kb <= 0.0 && kappa_b <= 0.0) { return vec3<f32>(0.0); }
     let xo0 = pos[hg.idx.x].xyz;
     let xo1 = pos[hg.idx.y].xyz;
     let xp = pos[hg.idx.z].xyz;
     let xq = pos[hg.idx.w].xyz;
 
     let e = xq - xp;
-    let e_sq = dot(e, e);
-    if (e_sq < 1.0e-14) { return vec3<f32>(0.0); }
     let n1 = cross(xp - xo0, xq - xo0);
     let n2 = cross(xq - xo1, xp - xo1);
-    let l1_sq = dot(n1, n1);
-    let l2_sq = dot(n2, n2);
-    if (l1_sq < 1.0e-14 || l2_sq < 1.0e-14) { return vec3<f32>(0.0); }
-    let inv_e = inverseSqrt(e_sq);
-    let inv_l1 = inverseSqrt(l1_sq);
-    let inv_l2 = inverseSqrt(l2_sq);
-    let elen = e_sq * inv_e;
-    let u1 = n1 * inv_l1;
-    let u2 = n2 * inv_l2;
-    let cos_t = clamp(dot(u1, u2), -1.0, 1.0);
-    // Positive theta when o0, o1 fold toward +u1/+u2, matching dtheta/dxo0 = +(elen/l1_sq)*n1.
-    let sin_t = dot(cross(u2, u1), e * inv_e);
-    let theta = atan2(sin_t, cos_t);
+    let l1 = length(n1);
+    let l2 = length(n2);
+    let le = length(e);
+    if (l1 < HINGE_EPS || l2 < HINGE_EPS || le < HINGE_EPS) { return vec3<f32>(0.0); }
+
+    let eh = e / le;
+    let u1 = n1 / l1;
+    let u2 = n2 / l2;
+    let theta = atan2(dot(cross(u1, u2), eh), dot(u1, u2));
 
     let len0 = hg.params.y;
-    var coeff = kb * len0 * (theta - hg.params.x);
-    let kappa_b = hg.params.w;
+    var coeff = kb * len0 * wrap_angle(theta - hg.params.x);
+    var k_eff = kb * len0;
     if (kappa_b > 0.0) {
         let xto0 = state_buf[hg.idx.x].xyz;
         let xto1 = state_buf[hg.idx.y].xyz;
         let xtp = state_buf[hg.idx.z].xyz;
         let xtq = state_buf[hg.idx.w].xyz;
         let et = xtq - xtp;
-        let et_sq = dot(et, et);
         let nt1 = cross(xtp - xto0, xtq - xto0);
         let nt2 = cross(xtq - xto1, xtp - xto1);
-        let lt1_sq = dot(nt1, nt1);
-        let lt2_sq = dot(nt2, nt2);
-        if (et_sq > 1.0e-14 && lt1_sq > 1.0e-14 && lt2_sq > 1.0e-14) {
-            let ut1 = nt1 * inverseSqrt(lt1_sq);
-            let ut2 = nt2 * inverseSqrt(lt2_sq);
-            let th_prev = atan2(dot(cross(ut2, ut1), et * inverseSqrt(et_sq)), clamp(dot(ut1, ut2), -1.0, 1.0));
-            coeff = coeff + kappa_b * len0 * (theta - th_prev) * pcfg.inv_h;
+        let lt1 = length(nt1);
+        let lt2 = length(nt2);
+        let let_e = length(et);
+        if (lt1 >= HINGE_EPS && lt2 >= HINGE_EPS && let_e >= HINGE_EPS) {
+            let ut1 = nt1 / lt1;
+            let ut2 = nt2 / lt2;
+            let eth = et / let_e;
+            let th_prev = atan2(dot(cross(ut1, ut2), eth), dot(ut1, ut2));
+            coeff = coeff + kappa_b * len0 * wrap_angle(theta - th_prev) * pcfg.inv_h;
+            k_eff = k_eff + kappa_b * len0 * pcfg.inv_h;
         }
     }
 
-    let k_eff = (kb + kappa_b * pcfg.inv_h) * len0;
-    let inv_l1_sq = inv_l1 * inv_l1;
-    let inv_l1_safe = min(inv_l1_sq, 1.0e4);
-    if (slot == 0u) {
-        add_hess_rank1(h_diag, h_off, k_eff * e_sq * inv_l1_safe, u1);
-        return (coeff * elen * inv_l1_sq) * n1;
-    }
-    let inv_l2_sq = inv_l2 * inv_l2;
-    let inv_l2_safe = min(inv_l2_sq, 1.0e4);
+    let m1 = n1 / (l1 * l1);
+    let m2 = n2 / (l2 * l2);
+    var di = -le * m1;
     if (slot == 1u) {
-        add_hess_rank1(h_diag, h_off, k_eff * e_sq * inv_l2_safe, u2);
-        return (coeff * elen * inv_l2_sq) * n2;
+        di = -le * m2;
+    } else if (slot == 2u) {
+        di = -(dot(xo0 - xq, eh) * m1 + dot(xo1 - xq, eh) * m2);
+    } else if (slot == 3u) {
+        di = dot(xo0 - xp, eh) * m1 + dot(xo1 - xp, eh) * m2;
     }
-    if (slot == 2u) {
-        let d_p1 = dot(xq - xo0, e) * inv_e;
-        let d_p2 = dot(xq - xo1, e) * inv_e;
-        add_hess_rank1(h_diag, h_off, k_eff * d_p1 * d_p1 * inv_l1_safe, u1);
-        add_hess_rank1(h_diag, h_off, k_eff * d_p2 * d_p2 * inv_l2_safe, u2);
-        return coeff * (-(d_p1 * inv_l1_sq) * n1 - (d_p2 * inv_l2_sq) * n2);
-    }
-    let d_q1 = dot(xo0 - xp, e) * inv_e;
-    let d_q2 = dot(xo1 - xp, e) * inv_e;
-    add_hess_rank1(h_diag, h_off, k_eff * d_q1 * d_q1 * inv_l1_safe, u1);
-    add_hess_rank1(h_diag, h_off, k_eff * d_q2 * d_q2 * inv_l2_safe, u2);
-    return coeff * (-(d_q1 * inv_l1_sq) * n1 - (d_q2 * inv_l2_sq) * n2);
+    add_hess_rank1(h_diag, h_off, k_eff, di);
+    return coeff * di;
 }
 
 // Stable Neo-Hookean volumetric tetrahedron gradient (Smith et al. 2018).
@@ -395,14 +434,8 @@ fn friction_grad(slip: vec3<f32>, normal: vec3<f32>, load: f32, eps: f32) -> vec
     return g - dot(g, normal) * normal;
 }
 
-@compute @workgroup_size(64)
-fn eval_grad_elements(
-    @builtin(global_invocation_id) gid: vec3<u32>,
-    @builtin(num_workgroups) nwg: vec3<u32>,
-) {
-    let i = lin_id(gid, nwg);
+fn eval_vertex_elements(i: u32) {
     let n = pcfg.n_verts;
-    if (i >= n) { return; }
     let xi = pos[i];
     if (xi.w <= 0.0) {
         vecs[i] = vec4<f32>(0.0); // w = 0 marks pinned/kinematic
@@ -450,7 +483,16 @@ fn eval_grad_elements(
             h_diag.y = h_diag.y + pcfg.ground_k;
             if (pcfg.ground_mu > 0.0) {
                 let slip = xi.xyz - state_buf[i].xyz;
-                grad = grad + friction_grad(slip, vec3<f32>(0.0, 1.0, 0.0), pcfg.ground_mu * load, pcfg.friction_eps * pcfg.h);
+                let tang = vec3<f32>(slip.x, 0.0, slip.z);
+                let un = length(tang);
+                if (un > 1.0e-12) {
+                    let eps_h = max(pcfg.friction_eps * pcfg.h, 1.0e-9);
+                    let phi = select((2.0 - un / eps_h) / eps_h, 1.0 / un, un > eps_h);
+                    let s = pcfg.ground_mu * load * phi;
+                    grad = grad + s * tang;
+                    h_diag.x = h_diag.x + s;
+                    h_diag.z = h_diag.z + s;
+                }
             }
         }
     }
@@ -461,22 +503,22 @@ fn eval_grad_elements(
 }
 
 @compute @workgroup_size(64)
-fn propose_step(
+fn eval_grad_elements(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(num_workgroups) nwg: vec3<u32>,
 ) {
     let i = lin_id(gid, nwg);
+    if (i >= pcfg.n_verts) { return; }
+    eval_vertex_elements(i);
+}
+
+fn propose_vertex(i: u32, step_scale: f32, cap: f32, allow_neural: bool) {
     let n = pcfg.n_verts;
-    if (i >= n) { return; }
     let x = pos[i];
     vecs[5u * n + i] = x; // x_before
+    let dx_k = state_buf[4u * n + i].xyz;
+    state_buf[7u * n + i] = vec4<f32>(dx_k, 0.0);
     if (x.w <= 0.0) { return; }
-    let scale_vec = exp(clamp(
-        vec3<f32>(meta_stats[META_LOG_SCALE], meta_stats[META_LOG_SCALE + 1u], meta_stats[META_LOG_SCALE + 2u]),
-        vec3<f32>(NEDO_MIN_LOG_SCALE),
-        vec3<f32>(pcfg.max_log_scale),
-    ));
-    let scale_iso = (scale_vec.x + scale_vec.y + scale_vec.z) * (1.0 / 3.0);
     let d = vecs[4u * n + i].xyz;
     let g = vecs[i].xyz;
     let hd4 = state_buf[5u * n + i];
@@ -491,10 +533,6 @@ fn propose_step(
     let h12 = ho4.y;
     let g_len = length(g);
     let d_len = length(d);
-    let grav_vec = vec3<f32>(pcfg.gravity_x, pcfg.gravity_y, pcfg.gravity_z);
-    let is_zero_g = dot(grav_vec, grav_vec) < 0.01;
-    let seam_floor = select(0.0003, 0.0008, is_zero_g);
-    let cap = select(min(scale_iso, 0.002), min(max(scale_iso, seam_floor), 0.002), pcfg.n_seams > 0u);
     var delta = vec3<f32>(0.0);
     if (g_len > 1.0e-12) {
         let neg_g = -g;
@@ -517,10 +555,10 @@ fn propose_step(
                 g_newton = cand;
             }
         }
-        var raw_step = 0.5 * g_newton;
+        var raw_step = step_scale * g_newton;
         let q_newton = dot(neg_g, g_newton);
         let gn_len = length(g_newton);
-        if (gn_len > 1.0e-12 && d_len > 1.0e-12) {
+        if (allow_neural && gn_len > 1.0e-12 && d_len > 1.0e-12) {
             let n_hat = g_newton / gn_len;
             let d_par_mag = dot(n_hat, d);
             if (d_par_mag > 0.0) {
@@ -539,7 +577,7 @@ fn propose_step(
                     let dhd = dot(d_safe, hd);
                     if (dhd > 1.0e-16 && g_dot_d * g_dot_d >= 0.25 * q_newton * dhd) {
                         let alpha_q = g_dot_d / dhd;
-                        raw_step = (0.5 * alpha_q) * d_safe;
+                        raw_step = (step_scale * alpha_q) * d_safe;
                     }
                 }
             }
@@ -547,9 +585,19 @@ fn propose_step(
         let sl = length(raw_step);
         delta = select(raw_step, raw_step * (cap / sl), sl > cap && sl > 1.0e-12);
     }
-    let dx = state_buf[4u * n + i].xyz + delta;
+    let dx = dx_k + delta;
     state_buf[4u * n + i] = vec4<f32>(dx, 0.0);
     pos[i] = vec4<f32>(state_buf[n + i].xyz + dx, x.w);
+}
+
+@compute @workgroup_size(64)
+fn propose_step(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let i = lin_id(gid, nwg);
+    if (i >= pcfg.n_verts) { return; }
+    propose_vertex(i, 0.5, 0.01, pcfg.use_neural_dir != 0u);
 }
 
 @compute @workgroup_size(64)

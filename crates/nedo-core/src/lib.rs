@@ -10,7 +10,7 @@ pub mod weights;
 
 pub use gpu::{ComputeTier, NedoError, NedoGpu};
 pub use mesh::{
-    ClothMaterial, ColliderMesh, CompliantAttachment, InitMode, Problem, SeamSample, SimConfig,
-    Spring, TetMaterial, Topology, lumped_cloth_masses,
+    ClothMaterial, ColliderMesh, CompliantAttachment, InitMode, Problem, RestAngle, SeamSample,
+    SimConfig, Spring, TetMaterial, Topology, lumped_cloth_masses,
 };
 pub use solver::{NedoSolver, StepProfile, StepStats};

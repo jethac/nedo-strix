@@ -13,6 +13,36 @@ const NET_F16_WGSL: &str = include_str!("../wgsl/nedo_net_f16.wgsl");
 const NET_F32_WGSL: &str = include_str!("../wgsl/nedo_net_f32.wgsl");
 const PHYSICS_WGSL: &str = include_str!("../wgsl/physics.wgsl");
 const COLLISION_DAT_WGSL: &str = include_str!("../wgsl/collision_dat.wgsl");
+const CHEB_WGSL: &str = include_str!("../wgsl/chebyshev.wgsl");
+const SOLVE_COLOR_WGSL: &str = include_str!("../wgsl/solve_color.wgsl");
+const PREP_INDIRECT_WGSL: &str = r#"
+struct IndirectCfg {
+    off_pairs: u32,
+    max_vt_pairs: u32,
+    off_ee_pairs: u32,
+    max_ee_pairs: u32,
+    self_contact: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+}
+@group(0) @binding(0) var<uniform> icfg: IndirectCfg;
+@group(0) @binding(1) var<storage, read> hash_ro: array<u32>;
+@group(0) @binding(2) var<storage, read_write> indirect_args: array<u32>;
+
+@compute @workgroup_size(1)
+fn prep_contact_indirect() {
+    let sc_on = icfg.self_contact != 0u;
+    let vt_cnt = select(0u, min(hash_ro[icfg.off_pairs], icfg.max_vt_pairs), sc_on);
+    indirect_args[0] = min((vt_cnt + 63u) / 64u, 65535u);
+    indirect_args[1] = 1u;
+    indirect_args[2] = 1u;
+    let ee_cnt = select(0u, min(hash_ro[icfg.off_ee_pairs], icfg.max_ee_pairs), sc_on && icfg.max_ee_pairs > 0u);
+    indirect_args[4] = min((ee_cnt + 63u) / 64u, 65535u);
+    indirect_args[5] = 1u;
+    indirect_args[6] = 1u;
+}
+"#;
 const ENCODE_WMMA_B64_SPV: &[u8] = include_bytes!("../assets/nedo_encode_wmma_b64.spv");
 const UPDATE_WMMA_B64_SPV: &[u8] = include_bytes!("../assets/nedo_update_wmma_b64.spv");
 
@@ -36,13 +66,12 @@ fn hash_col_cell_u32(cx: i32, cy: i32, cz: i32, mask: u32) -> usize {
 fn build_col_csr(
     col_verts: &[[f32; 4]],
     col_tris: &[[u32; 3]],
-    body_r: f32,
+    pad: f32,
     col_cell: f32,
     hash_size: u32,
 ) -> (Vec<u32>, Vec<u32>) {
     let mask = hash_size - 1;
     let inv_c = 1.0f32 / col_cell;
-    let pad = body_r + 0.0081;
     let mut counts = vec![0u32; hash_size as usize];
     for &[ia, ib, ic] in col_tris {
         let a = col_verts[ia as usize];
@@ -159,8 +188,8 @@ struct PhysConfigGpu {
     friction_eps: f32,
     max_log_scale: f32,
     initial_log_scale: f32,
-    _pad0: u32,
-    _pad1: u32,
+    use_neural_dir: u32,
+    off_color_verts: u32,
     _pad2: u32,
     off_vt_off: u32,
     off_vt_items: u32,
@@ -179,6 +208,7 @@ struct TriDataGpu {
     dm_inv: [f32; 4],
     c2d: [f32; 4],
     params: [f32; 4],
+    press_ramp: [f32; 4],
 }
 
 #[repr(C)]
@@ -224,6 +254,23 @@ struct ContactParamsGpu {
     self_contact: u32,
     enable_dat: u32,
     max_vt_pairs: u32,
+    cloth_damping: f32,
+    off_col_cands: u32,
+    off_vert_vt: u32,
+    off_vert_ee: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+struct IndirectCfgGpu {
+    off_pairs: u32,
+    max_vt_pairs: u32,
+    off_ee_pairs: u32,
+    max_ee_pairs: u32,
+    self_contact: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
 }
 
 #[repr(C)]
@@ -250,9 +297,9 @@ struct HashLayoutGpu {
     max_ee_pairs: u32,
     off_se_off: u32,
     off_se_items: u32,
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
+    off_vt_hess: u32,
+    off_col_params: u32,
+    off_color_verts: u32,
 }
 
 /// Output of a single network-only forward pass `(log_scale, directions, updates)`.
@@ -350,7 +397,7 @@ pub struct NedoSolver {
     col_curr_cpu: Vec<[f32; 4]>,
     col_tris_cpu: Vec<[u32; 3]>,
     col_cell: f32,
-    col_body_r: f32,
+    col_pad: f32,
     col_items_cap: u32,
     attach_verts: Vec<u32>,
 
@@ -383,6 +430,13 @@ pub struct NedoSolver {
     pl_accept: wgpu::ComputePipeline,
     pl_finish_vel: wgpu::ComputePipeline,
 
+    // Chebyshev semi-iterative acceleration
+    cheb_slots: u32,
+    cheb_stride: u32,
+    _cheb_buf: Option<wgpu::Buffer>,
+    bg_cheb: Option<wgpu::BindGroup>,
+    pl_cheb: Option<wgpu::ComputePipeline>,
+
     // Collision + DAT pipelines
     bg_col: wgpu::BindGroup,
     pl_eval_cons: wgpu::ComputePipeline,
@@ -396,15 +450,28 @@ pub struct NedoSolver {
     pl_ee_contact: wgpu::ComputePipeline,
     pl_vt_apply: wgpu::ComputePipeline,
     pl_body_contact: wgpu::ComputePipeline,
+    pl_detect_body: wgpu::ComputePipeline,
     pl_dat_vt: wgpu::ComputePipeline,
     pl_dat_ee: wgpu::ComputePipeline,
     pl_dat_col: wgpu::ComputePipeline,
     pl_dat_apply: wgpu::ComputePipeline,
+
+    // Vertex-colored Gauss-Seidel pipelines
+    color_ranges: Vec<(u32, u32)>,
+    color_stride: u32,
+    _color_slice_buf: wgpu::Buffer,
+    bg_color_slice: wgpu::BindGroup,
+    bg_solve_color: wgpu::BindGroup,
+    pl_solve_color: wgpu::ComputePipeline,
+    indirect_buf: wgpu::Buffer,
+    _icfg_buf: wgpu::Buffer,
+    bg_indirect: wgpu::BindGroup,
+    pl_prep_indirect: wgpu::ComputePipeline,
 }
 
 impl NedoSolver {
     pub fn new(gpu: NedoGpu, prob: &Problem, cfg: SimConfig) -> Result<Self, NedoError> {
-        let topo = Topology::build(prob)?;
+        let topo = Topology::build_with_depth(prob, cfg.self_contact_topo_depth)?;
         let n = topo.n_verts;
         let n_safe = n.max(1);
         let tile_verts = gpu.tier.tile_verts();
@@ -451,13 +518,13 @@ impl NedoSolver {
             let v = prob.velocities.get(i).copied().unwrap_or([0.0; 3]);
             vel_init.push([v[0] as f32, v[1] as f32, v[2] as f32, 0.0]);
         }
-        // state_buf = [xt, xref, vel, y_pred, dx, H_diag(xx,yy,zz,xy), H_off(xz,yz,0,0)]
-        let mut state_init = Vec::with_capacity(7 * n_safe as usize);
+        // state_buf = [xt, xref, vel, y_pred, dx, H_diag(xx,yy,zz,xy), H_off(xz,yz,0,0), cheb_dx_k, cheb_dx_km1]
+        let mut state_init = Vec::with_capacity(9 * n_safe as usize);
         state_init.extend_from_slice(&pos_init); // xt
         state_init.extend_from_slice(&pos_init); // xref
         state_init.extend_from_slice(&vel_init); // vel
         state_init.extend_from_slice(&pos_init); // y_pred
-        state_init.extend(std::iter::repeat_n([0.0f32; 4], 3 * n_safe as usize)); // dx + H3x3
+        state_init.extend(std::iter::repeat_n([0.0f32; 4], 5 * n_safe as usize)); // dx + H3x3 + cheb
 
         // Build cloth TriDataGpu + cloth_tris
         let mut tris_gpu = Vec::with_capacity(prob.tris.len().max(1));
@@ -527,9 +594,10 @@ impl NedoSolver {
                 .get(mi as usize)
                 .copied()
                 .unwrap_or_else(|| crate::mesh::ClothMaterial::isotropic(25.0, 15.0, 5e-4, 0.2));
-            let press_bits = (prob.pressure.get(ti).copied().unwrap_or(0.0) as f32).to_bits();
+            let press = prob.pressure.get(ti).copied().unwrap_or(0.0) as f32;
+            let pramp = prob.pressure_ramp.get(ti).copied().unwrap_or([-1.0, 0.0]);
             tris_gpu.push(TriDataGpu {
-                idx: [i0, i1, i2, press_bits],
+                idx: [i0, i1, i2, 0],
                 dm_inv,
                 c2d: [
                     mat.c11 as f32,
@@ -543,6 +611,7 @@ impl NedoSolver {
                     mat.buckling_warp as f32,
                     mat.buckling_weft as f32,
                 ],
+                press_ramp: [press, pramp[0] as f32, pramp[1] as f32, 0.0],
             });
         }
         if tris_gpu.is_empty() {
@@ -636,23 +705,36 @@ impl NedoSolver {
         topo_blob.extend_from_slice(&topo.seam_excl.offsets);
         let off_se_items = topo_blob.len() as u32;
         topo_blob.extend_from_slice(&topo.seam_excl.items);
+        let off_color_verts = topo_blob.len() as u32;
+        topo_blob.extend_from_slice(&topo.color_verts);
         if topo_blob.is_empty() {
             topo_blob.push(0);
         }
+        let color_ranges: Vec<(u32, u32)> = topo
+            .color_offsets
+            .windows(2)
+            .map(|w| (w[0], w[1] - w[0]))
+            .collect();
 
-        // Pack colliders into `col_data`: [curr_verts, prev_verts, tri_indices]
+        // Pack colliders into `col_data`: [curr_verts, prev_verts, tri_indices, col_params]
         let mut col_verts: Vec<[f32; 4]> = Vec::new();
         let mut col_prev: Vec<[f32; 4]> = Vec::new();
         let mut col_tris: Vec<[f32; 4]> = Vec::new();
+        let mut col_params: Vec<[f32; 4]> = Vec::new();
         let mut col_tris_cpu: Vec<[u32; 3]> = Vec::new();
         let mut body_r = 0.0f32;
         let mut body_k = 0.0f32;
         let mut body_mu = 0.0f32;
         for (ci, c) in prob.colliders.iter().enumerate() {
             let base = col_verts.len() as u32;
-            body_r = body_r.max(c.radius as f32);
-            body_k = body_k.max(c.stiffness as f32);
-            body_mu = body_mu.max(c.friction as f32);
+            let r_c = c.radius as f32;
+            let k_c = c.stiffness as f32;
+            let mu_c = c.friction as f32;
+            let kd_c = prob.collider_damping.get(ci).copied().unwrap_or(0.0) as f32;
+            body_r = body_r.max(r_c);
+            body_k = body_k.max(k_c);
+            body_mu = body_mu.max(mu_c);
+            col_params.push([r_c, k_c, mu_c, kd_c]);
             for (idx, p) in c.positions.iter().enumerate() {
                 col_verts.push([p[0] as f32, p[1] as f32, p[2] as f32, 0.0]);
                 let pp = c.prev_positions.get(idx).copied().unwrap_or(*p);
@@ -677,12 +759,16 @@ impl NedoSolver {
         col_data.extend_from_slice(&col_prev);
         let off_col_tris = col_data.len() as u32;
         col_data.extend_from_slice(&col_tris);
+        let off_col_params = col_data.len() as u32;
+        col_data.extend_from_slice(&col_params);
         if col_data.is_empty() {
             col_data.push([0.0; 4]);
         }
 
         // Compute adaptive collider spatial-hash cell size for meshes > COL_HASH_MIN_TRIS.
         let use_col_hash = n_col_tris > COL_HASH_MIN_TRIS;
+        let use_col_cands = cfg.colored_gauss_seidel && n_col_tris > 2_000;
+        let col_pad = body_r + if use_col_cands { 0.0161 } else { 0.0081 };
         let (mut col_cell, init_col_csr) = if use_col_hash {
             let mut extents = Vec::with_capacity(n_col_tris as usize);
             for c in &prob.colliders {
@@ -704,14 +790,15 @@ impl NedoSolver {
                 .get((extents.len() * 9) / 10)
                 .copied()
                 .unwrap_or(0.035);
-            let mut cell = (p90 * 0.85).max(body_r * 4.5).clamp(0.028, 0.06);
-            let mut csr = build_col_csr(&col_curr_cpu, &col_tris_cpu, body_r, cell, COL_HASH_SIZE);
+            let min_cell = if use_col_cands { 0.016 } else { 0.028 };
+            let mut cell = (p90 * 0.85).max(body_r * 4.5).clamp(min_cell, 0.06);
+            let mut csr = build_col_csr(&col_curr_cpu, &col_tris_cpu, col_pad, cell, COL_HASH_SIZE);
             for _ in 0..5 {
                 if csr.1.len() <= 2_000_000 {
                     break;
                 }
                 cell *= 2.0;
-                csr = build_col_csr(&col_curr_cpu, &col_tris_cpu, body_r, cell, COL_HASH_SIZE);
+                csr = build_col_csr(&col_curr_cpu, &col_tris_cpu, col_pad, cell, COL_HASH_SIZE);
             }
             (cell, Some(csr))
         } else {
@@ -759,8 +846,14 @@ impl NedoSolver {
         }
         let off_attach = cons_data.len() as u32;
         let mut attach_verts = Vec::with_capacity(prob.compliant_attachments.len());
-        for att in &prob.compliant_attachments {
+        for (ai, att) in prob.compliant_attachments.iter().enumerate() {
             attach_verts.push(att.vertex);
+            let rel_s = prob
+                .attachment_release
+                .get(ai)
+                .copied()
+                .filter(|r| r.is_finite() && *r >= 0.0)
+                .unwrap_or(-1.0) as f32;
             cons_data.push([
                 att.target[0] as f32,
                 att.target[1] as f32,
@@ -771,7 +864,7 @@ impl NedoSolver {
                 att.stiffness as f32,
                 att.ramp_start as f32,
                 att.ramp_duration as f32,
-                0.0,
+                rel_s,
             ]);
         }
         let n_attach = prob.compliant_attachments.len() as u32;
@@ -779,8 +872,8 @@ impl NedoSolver {
             cons_data.push([0.0; 4]);
         }
 
-        let max_vt_pairs = (n_safe * 64).max(8192);
-        let max_ee_pairs = if cfg.self_contact && n_edges > 0 {
+        let max_vt_pairs = (n_safe * 32).max(8192);
+        let max_ee_pairs = if cfg.self_contact && cfg.enable_ee_self_contact && n_edges > 0 {
             (n_safe * 16).max(2048)
         } else {
             0
@@ -789,18 +882,42 @@ impl NedoSolver {
         let off_pairs = off_buckets + HASH_SIZE * BUCKET_CAP;
         let off_dat = off_pairs + 2 + max_vt_pairs * 2;
         let off_vt_grad = off_dat + n_safe;
-        let off_ee_pairs = off_vt_grad + n_safe * 3;
+        let off_vt_hess = off_vt_grad + n_safe * 3;
+        let off_ee_pairs = off_vt_hess + n_safe * 6;
         let off_col_hash = if max_ee_pairs > 0 {
             off_ee_pairs + 1 + max_ee_pairs * 2
         } else {
             off_ee_pairs
         };
-        let (off_col_buckets, col_hash_mask, col_items_cap, hash_total_u32) = if let Some((_, ref items)) = init_col_csr {
+        let (off_col_buckets, col_hash_mask, col_items_cap, hash_after_col) = if let Some((_, ref items)) = init_col_csr {
             let ob = off_col_hash + COL_HASH_SIZE + 1;
             let cap = (items.len() as u32 * 2).max(n_col_tris * 16).max(1);
             (ob, COL_HASH_SIZE - 1, cap, ob + cap)
         } else {
             (off_col_hash, 0, 0, off_col_hash)
+        };
+        let use_vert_sc = cfg.colored_gauss_seidel && cfg.self_contact && !prob.tris.is_empty();
+        let off_vert_vt = if use_vert_sc { hash_after_col } else { 0 };
+        let after_vt = if use_vert_sc {
+            hash_after_col + n_safe * (1 + 2 * 56)
+        } else {
+            hash_after_col
+        };
+        let off_vert_ee = if use_vert_sc && max_ee_pairs > 0 {
+            after_vt
+        } else {
+            0
+        };
+        let after_ee = if off_vert_ee != 0 {
+            after_vt + n_safe * (1 + 4 * 16)
+        } else {
+            after_vt
+        };
+        let off_col_cands = if use_col_cands { after_ee } else { 0 };
+        let hash_total_u32 = if off_col_cands != 0 {
+            after_ee + n_safe * 13
+        } else {
+            after_ee
         };
         let col_bucket_cap = col_items_cap;
 
@@ -826,13 +943,13 @@ impl NedoSolver {
             max_ee_pairs,
             off_se_off,
             off_se_items,
-            _pad0: 0,
-            _pad1: 0,
-            _pad2: 0,
+            off_vt_hess,
+            off_col_params,
+            off_color_verts,
         };
 
         let vel_damp = if cfg.damping_rate > 0.0 {
-            (-cfg.damping_rate * cfg.dt).exp() as f32
+            ((-cfg.damping_rate * cfg.dt).exp() as f32).clamp(0.5, 1.0)
         } else {
             1.0
         };
@@ -858,8 +975,8 @@ impl NedoSolver {
             friction_eps: cfg.friction_eps as f32,
             max_log_scale: -3.0,
             initial_log_scale: init_ls,
-            _pad0: 0,
-            _pad1: 0,
+            use_neural_dir: u32::from(cfg.use_neural_direction && cfg.reflection_equivariance),
+            off_color_verts,
             _pad2: 0,
             off_vt_off,
             off_vt_items,
@@ -872,6 +989,22 @@ impl NedoSolver {
         };
 
         let cell_size = cfg.query_radius.max(0.015) as f32;
+        let mut iso_bound = if cfg.self_contact {
+            0.5 * cfg.dat_gamma * cfg.query_radius
+        } else {
+            f64::MAX
+        };
+        if !prob.colliders.is_empty() {
+            let r_gap = (cfg.query_radius - 2.0 * cfg.cloth_contact_radius).max(0.0);
+            for col in &prob.colliders {
+                iso_bound = iso_bound.min(cfg.dat_gamma * (col.radius + r_gap));
+            }
+        }
+        let iso_bound = if iso_bound == f64::MAX {
+            0.005f32
+        } else {
+            iso_bound.max(0.0005) as f32
+        };
         let ccfg_gpu = ContactParamsGpu {
             n_verts: n,
             n_tris: prob.tris.len() as u32,
@@ -891,12 +1024,16 @@ impl NedoSolver {
             body_mu,
             friction_eps_h: (cfg.friction_eps * cfg.dt) as f32,
             dat_gamma: cfg.dat_gamma as f32,
-            iso_bound: (0.5 * cfg.dat_gamma * cfg.query_radius).max(0.005) as f32,
+            iso_bound,
             time_s: 0.0,
             inv_h: (1.0 / cfg.dt) as f32,
             self_contact: u32::from(cfg.self_contact && !prob.tris.is_empty()),
             enable_dat: u32::from(cfg.enable_dat),
             max_vt_pairs,
+            cloth_damping: cfg.cloth_contact_damping as f32,
+            off_col_cands,
+            off_vert_vt,
+            off_vert_ee,
         };
 
         let dev = &gpu.device;
@@ -1202,10 +1339,207 @@ impl NedoSolver {
         let pl_ee_contact = mk_pl("eval_ee_contact_grad", &pl_lay_col, &col_mod, "eval_ee_contact_grad");
         let pl_vt_apply = mk_pl("apply_vt_contact_grad", &pl_lay_col, &col_mod, "apply_vt_contact_grad");
         let pl_body_contact = mk_pl("eval_body_contact_grad", &pl_lay_col, &col_mod, "eval_body_contact_grad");
+        let pl_detect_body = mk_pl("detect_body_cands", &pl_lay_col, &col_mod, "detect_body_cands");
         let pl_dat_vt = mk_pl("dat_vt_pass", &pl_lay_col, &col_mod, "dat_vt_pass");
         let pl_dat_ee = mk_pl("dat_ee_pass", &pl_lay_col, &col_mod, "dat_ee_pass");
         let pl_dat_col = mk_pl("dat_col_pass", &pl_lay_col, &col_mod, "dat_col_pass");
         let pl_dat_apply = mk_pl("dat_apply", &pl_lay_col, &col_mod, "dat_apply");
+
+        let color_stride = dev.limits().min_uniform_buffer_offset_alignment.max(256);
+        let mut color_table = vec![0u8; color_ranges.len().max(1) * color_stride as usize];
+        for (ci, &(c_off, c_len)) in color_ranges.iter().enumerate() {
+            let off = ci * color_stride as usize;
+            let words = [c_off, c_len, ci as u32, 0u32];
+            color_table[off..off + 16].copy_from_slice(bytemuck::bytes_of(&words));
+        }
+        let color_slice_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("nedo-color-slice"),
+            contents: &color_table,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let bgl_color_slice = mk_bgl(
+            "bgl-color-slice",
+            &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: std::num::NonZeroU64::new(16),
+                },
+                count: None,
+            }],
+        );
+        let bg_color_slice = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg-color-slice"),
+            layout: &bgl_color_slice,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &color_slice_buf,
+                    offset: 0,
+                    size: std::num::NonZeroU64::new(16),
+                }),
+            }],
+        });
+        let bgl_solve_color = mk_bgl(
+            "bgl-solve-color",
+            &[
+                u_ent(0),
+                u_ent(1),
+                u_ent(2),
+                rw_ent(3),
+                rw_ent(4),
+                ro_ent(5),
+                ro_ent(6),
+                ro_ent(7),
+                ro_ent(8),
+                ro_ent(9),
+                ro_ent(10),
+            ],
+        );
+        let pl_lay_solve_color = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pl-solve-color"),
+            bind_group_layouts: &[Some(&bgl_solve_color), Some(&bgl_color_slice)],
+            immediate_size: 0,
+        });
+        let bg_solve_color = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg-solve-color"),
+            layout: &bgl_solve_color,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: pcfg_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: ccfg_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: hlay_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: pos_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: state_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: tris_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: hinges_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: topo_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 8, resource: col_data_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 9, resource: hash_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 10, resource: cons_buf.as_entire_binding() },
+            ],
+        });
+        let solve_color_mod = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("nedo-solve-color"),
+            source: wgpu::ShaderSource::Wgsl(SOLVE_COLOR_WGSL.into()),
+        });
+        let pl_solve_color = mk_pl("solve_color", &pl_lay_solve_color, &solve_color_mod, "solve_color");
+
+        let icfg_gpu = IndirectCfgGpu {
+            off_pairs,
+            max_vt_pairs,
+            off_ee_pairs,
+            max_ee_pairs,
+            self_contact: u32::from(cfg.self_contact && !prob.tris.is_empty()),
+            _p0: 0,
+            _p1: 0,
+            _p2: 0,
+        };
+        let icfg_buf = mk_uniform("nedo-icfg", bytemuck::bytes_of(&icfg_gpu));
+        let indirect_init = [0u32, 1, 1, 0, 0, 1, 1, 0];
+        let indirect_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("nedo-contact-indirect"),
+            contents: bytemuck::cast_slice(&indirect_init),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+        });
+        let bgl_indirect = mk_bgl("bgl-indirect", &[u_ent(0), ro_ent(1), rw_ent(2)]);
+        let pl_lay_indirect = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pl-indirect"),
+            bind_group_layouts: &[Some(&bgl_indirect)],
+            immediate_size: 0,
+        });
+        let bg_indirect = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg-indirect"),
+            layout: &bgl_indirect,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: icfg_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: hash_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: indirect_buf.as_entire_binding() },
+            ],
+        });
+        let ind_mod = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("nedo-prep-indirect"),
+            source: wgpu::ShaderSource::Wgsl(PREP_INDIRECT_WGSL.into()),
+        });
+        let pl_prep_indirect = mk_pl("prep_contact_indirect", &pl_lay_indirect, &ind_mod, "prep_contact_indirect");
+
+        let cheb_stride = dev.limits().min_uniform_buffer_offset_alignment.max(256);
+        let cheb_slots = cfg.iterations.max(1);
+        let (_cheb_buf, bg_cheb, pl_cheb) = if let Some(rho) = cfg
+            .chebyshev_rho
+            .filter(|r| r.is_finite() && *r > 0.0 && *r < 1.0)
+        {
+            let rho2 = rho * rho;
+            const CHEB_WARMUP: u32 = 2;
+            let mut table = vec![0u8; cheb_slots as usize * cheb_stride as usize];
+            let mut omega = 1.0f64;
+            for k in 0..cheb_slots {
+                omega = if k <= CHEB_WARMUP || (cheb_slots > CHEB_WARMUP + 2 && k + 1 == cheb_slots) {
+                    1.0
+                } else if k == CHEB_WARMUP + 1 {
+                    2.0 / (2.0 - rho2)
+                } else {
+                    4.0 / (4.0 - rho2 * omega)
+                };
+                let off = k as usize * cheb_stride as usize;
+                let words = [omega as f32, 0.0, 0.0, 0.0];
+                table[off..off + 16].copy_from_slice(bytemuck::bytes_of(&words));
+            }
+            let cbuf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("nedo-cheb"),
+                contents: &table,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+            let bgl_cheb = mk_bgl(
+                "bgl-cheb",
+                &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: true,
+                            min_binding_size: std::num::NonZeroU64::new(16),
+                        },
+                        count: None,
+                    },
+                    u_ent(1),
+                    rw_ent(2),
+                    rw_ent(3),
+                ],
+            );
+            let pl_lay_cheb = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("pl-cheb"),
+                bind_group_layouts: &[Some(&bgl_cheb)],
+                immediate_size: 0,
+            });
+            let bg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("bg-cheb"),
+                layout: &bgl_cheb,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &cbuf,
+                            offset: 0,
+                            size: std::num::NonZeroU64::new(16),
+                        }),
+                    },
+                    wgpu::BindGroupEntry { binding: 1, resource: pcfg_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: pos_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: state_buf.as_entire_binding() },
+                ],
+            });
+            let cheb_mod = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("nedo-chebyshev"),
+                source: wgpu::ShaderSource::Wgsl(CHEB_WGSL.into()),
+            });
+            let pl = mk_pl("cheb_apply", &pl_lay_cheb, &cheb_mod, "cheb_apply");
+            (Some(cbuf), Some(bg), Some(pl))
+        } else {
+            (None, None, None)
+        };
 
         let has_constraints = !prob.springs.is_empty()
             || !prob.seams.is_empty()
@@ -1217,7 +1551,15 @@ impl NedoSolver {
             || prob
                 .compliant_attachments
                 .iter()
-                .any(|a| a.ramp_duration > 0.0 || a.ramp_start > 0.0);
+                .any(|a| a.ramp_duration > 0.0 || a.ramp_start > 0.0)
+            || prob
+                .attachment_release
+                .iter()
+                .any(|r| r.is_finite() && *r >= 0.0)
+            || prob
+                .pressure_ramp
+                .iter()
+                .any(|r| r[1] > 0.0 || r[0] > 0.0);
         let max_ramp_end_s = prob
             .seams
             .iter()
@@ -1227,6 +1569,13 @@ impl NedoSolver {
                     .iter()
                     .map(|a| a.ramp_start + a.ramp_duration),
             )
+            .chain(
+                prob.attachment_release
+                    .iter()
+                    .copied()
+                    .filter(|r| r.is_finite() && *r >= 0.0),
+            )
+            .chain(prob.pressure_ramp.iter().map(|r| (r[0] + r[1]).max(0.0)))
             .fold(0.0f64, f64::max);
 
         let solver = Self {
@@ -1253,7 +1602,7 @@ impl NedoSolver {
             col_curr_cpu,
             col_tris_cpu,
             col_cell,
-            col_body_r: body_r,
+            col_pad,
             col_items_cap,
             attach_verts,
             pos_buf,
@@ -1280,6 +1629,11 @@ impl NedoSolver {
             pl_propose_raw,
             pl_accept,
             pl_finish_vel,
+            cheb_slots,
+            cheb_stride,
+            _cheb_buf,
+            bg_cheb,
+            pl_cheb,
             bg_col,
             pl_eval_cons,
             pl_hash_clear,
@@ -1292,10 +1646,21 @@ impl NedoSolver {
             pl_ee_contact,
             pl_vt_apply,
             pl_body_contact,
+            pl_detect_body,
             pl_dat_vt,
             pl_dat_ee,
             pl_dat_col,
             pl_dat_apply,
+            color_ranges,
+            color_stride,
+            _color_slice_buf: color_slice_buf,
+            bg_color_slice,
+            bg_solve_color,
+            pl_solve_color,
+            indirect_buf,
+            _icfg_buf: icfg_buf,
+            bg_indirect,
+            pl_prep_indirect,
         };
         if let Some((offsets, items)) = init_col_csr {
             solver.gpu.queue.write_buffer(
@@ -1315,6 +1680,10 @@ impl NedoSolver {
         Ok(solver)
     }
 
+    pub fn num_colors(&self) -> usize {
+        self.color_ranges.len()
+    }
+
     /// Rebuilds the GPU body-collider CSR spatial hash from `col_curr_cpu`.
     /// Called automatically after `update_collider_positions`.
     pub fn rebuild_collider_hash(&self) {
@@ -1324,7 +1693,7 @@ impl NedoSolver {
         let (offsets, items) = build_col_csr(
             &self.col_curr_cpu,
             &self.col_tris_cpu,
-            self.col_body_r,
+            self.col_pad,
             self.col_cell,
             self.hlay_gpu.col_hash_mask + 1,
         );
@@ -1461,6 +1830,15 @@ impl NedoSolver {
                 pass.set_pipeline(&self.pl_detect_ee);
                 pass.dispatch_workgroups(ex, ey, 1);
             }
+            pass.set_bind_group(0, &self.bg_indirect, &[]);
+            pass.set_pipeline(&self.pl_prep_indirect);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        if self.ccfg_gpu.off_col_cands != 0 {
+            let (vx, vy) = dispatch_2d(self.n_verts.div_ceil(64));
+            pass.set_bind_group(0, &self.bg_col, &[]);
+            pass.set_pipeline(&self.pl_detect_body);
+            pass.dispatch_workgroups(vx, vy, 1);
         }
     }
 
@@ -1479,13 +1857,11 @@ impl NedoSolver {
             pass.dispatch_workgroups(vx, vy, 1);
         }
         if do_vt {
-            let (px, py) = dispatch_2d(self.max_vt_pairs.div_ceil(64));
             pass.set_pipeline(&self.pl_vt_contact);
-            pass.dispatch_workgroups(px, py, 1);
+            pass.dispatch_workgroups_indirect(&self.indirect_buf, 0);
             if self.max_ee_pairs > 0 {
-                let (epx, epy) = dispatch_2d(self.max_ee_pairs.div_ceil(64));
                 pass.set_pipeline(&self.pl_ee_contact);
-                pass.dispatch_workgroups(epx, epy, 1);
+                pass.dispatch_workgroups_indirect(&self.indirect_buf, 16);
             }
             pass.set_pipeline(&self.pl_vt_apply);
             pass.dispatch_workgroups(vx, vy, 1);
@@ -1508,18 +1884,16 @@ impl NedoSolver {
             pass.dispatch_workgroups(vx, vy, 1);
         }
         if self_active {
-            let (px, py) = dispatch_2d(self.max_vt_pairs.div_ceil(64));
             pass.set_pipeline(&self.pl_dat_vt);
-            pass.dispatch_workgroups(px, py, 1);
+            pass.dispatch_workgroups_indirect(&self.indirect_buf, 0);
             if self.max_ee_pairs > 0 {
-                let (epx, epy) = dispatch_2d(self.max_ee_pairs.div_ceil(64));
                 pass.set_pipeline(&self.pl_dat_ee);
-                pass.dispatch_workgroups(epx, epy, 1);
+                pass.dispatch_workgroups_indirect(&self.indirect_buf, 16);
             }
-            let (vx, vy) = dispatch_2d(self.n_verts.div_ceil(64));
-            pass.set_pipeline(&self.pl_dat_apply);
-            pass.dispatch_workgroups(vx, vy, 1);
         }
+        let (vx, vy) = dispatch_2d(self.n_verts.div_ceil(64));
+        pass.set_pipeline(&self.pl_dat_apply);
+        pass.dispatch_workgroups(vx, vy, 1);
     }
 
     /// Runs ONE pure network forward + propose + accept step on pre-uploaded `vecs[0..N]` gradients
@@ -1632,6 +2006,7 @@ impl NedoSolver {
                 pass.dispatch_workgroups(vx, vy, 1);
                 self.record_dat(&mut pass);
 
+                let mut cheb_iter = 0u32;
                 for iter in 0..self.cfg.iterations {
                     if has_contact
                         && self.cfg.detect_every_iters > 0
@@ -1642,37 +2017,82 @@ impl NedoSolver {
                         pass.set_pipeline(&self.pl_reset_ref);
                         pass.dispatch_workgroups(vx, vy, 1);
                         self.record_detect(&mut pass);
+                        cheb_iter = 0;
                     }
 
-                    // 1. Evaluate analytical incremental potential gradient
-                    pass.set_bind_group(0, &self.bg_phys, &[]);
-                    pass.set_pipeline(&self.pl_eval_elem);
-                    pass.dispatch_workgroups(vx, vy, 1);
-                    self.record_extra_grads(&mut pass, vx, vy);
+                    if self.cfg.colored_gauss_seidel {
+                        for (ci, &(_, c_len)) in self.color_ranges.iter().enumerate() {
+                            if c_len == 0 {
+                                continue;
+                            }
+                            let slice_off = ci as u32 * self.color_stride;
+                            let (cx, cy) = dispatch_2d(c_len.div_ceil(64));
+                            pass.set_bind_group(0, &self.bg_solve_color, &[]);
+                            pass.set_pipeline(&self.pl_solve_color);
+                            pass.set_bind_group(1, &self.bg_color_slice, &[slice_off]);
+                            pass.dispatch_workgroups(cx, cy, 1);
+                            if has_contact && self.cfg.enable_dat {
+                                pass.set_bind_group(0, &self.bg_col, &[]);
+                                pass.set_pipeline(&self.pl_dat_apply);
+                                pass.dispatch_workgroups(vx, vy, 1);
+                            }
+                        }
+                        if let (Some(pl_ch), Some(bg_ch)) = (&self.pl_cheb, &self.bg_cheb) {
+                            let off = cheb_iter.min(self.cheb_slots - 1) * self.cheb_stride;
+                            pass.set_bind_group(0, bg_ch, &[off]);
+                            pass.set_pipeline(pl_ch);
+                            pass.dispatch_workgroups(vx, vy, 1);
+                            cheb_iter += 1;
+                        }
+                        self.record_dat(&mut pass);
+                    } else {
+                        // 1. Evaluate analytical incremental potential gradient
+                        pass.set_bind_group(0, &self.bg_phys, &[]);
+                        pass.set_pipeline(&self.pl_eval_elem);
+                        pass.dispatch_workgroups(vx, vy, 1);
+                        self.record_extra_grads(&mut pass, vx, vy);
 
-                    // 2. Reflection-equivariant 4-stage fused NeDO GNN forward pass
-                    pass.set_bind_group(0, &self.bg_net, &[]);
-                    pass.set_pipeline(&self.pl_reduce);
-                    pass.dispatch_workgroups(self.n_parts, 1, 1);
-                    for bg_oct in &self.bg_net_octs {
-                        pass.set_bind_group(0, bg_oct, &[]);
-                        pass.set_pipeline(&self.pl_encode);
-                        pass.dispatch_workgroups(tx, ty, 1);
-                        pass.set_pipeline(&self.pl_update);
-                        pass.dispatch_workgroups(tx, ty, 1);
-                        pass.set_pipeline(&self.pl_scale);
-                        pass.dispatch_workgroups(1, 1, 1);
+                        // 2. 4-stage fused GNN forward pass (single pass or 8-octant equivariant)
+                        pass.set_bind_group(0, &self.bg_net, &[]);
+                        pass.set_pipeline(&self.pl_reduce);
+                        pass.dispatch_workgroups(self.n_parts, 1, 1);
+                        if self.cfg.reflection_equivariance {
+                            for bg_oct in &self.bg_net_octs {
+                                pass.set_bind_group(0, bg_oct, &[]);
+                                pass.set_pipeline(&self.pl_encode);
+                                pass.dispatch_workgroups(tx, ty, 1);
+                                pass.set_pipeline(&self.pl_update);
+                                pass.dispatch_workgroups(tx, ty, 1);
+                                pass.set_pipeline(&self.pl_scale);
+                                pass.dispatch_workgroups(1, 1, 1);
+                            }
+                        } else {
+                            pass.set_bind_group(0, &self.bg_net, &[]);
+                            pass.set_pipeline(&self.pl_encode);
+                            pass.dispatch_workgroups(tx, ty, 1);
+                            pass.set_pipeline(&self.pl_update);
+                            pass.dispatch_workgroups(tx, ty, 1);
+                            pass.set_pipeline(&self.pl_scale);
+                            pass.dispatch_workgroups(1, 1, 1);
+                        }
+
+                        // 3. Propose + optional Chebyshev + DAT truncation + accept history
+                        pass.set_bind_group(0, &self.bg_phys, &[]);
+                        pass.set_pipeline(&self.pl_propose);
+                        pass.dispatch_workgroups(vx, vy, 1);
+                        if let (Some(pl_ch), Some(bg_ch)) = (&self.pl_cheb, &self.bg_cheb) {
+                            let off = cheb_iter.min(self.cheb_slots - 1) * self.cheb_stride;
+                            pass.set_bind_group(0, bg_ch, &[off]);
+                            pass.set_pipeline(pl_ch);
+                            pass.dispatch_workgroups(vx, vy, 1);
+                            cheb_iter += 1;
+                        }
+                        self.record_dat(&mut pass);
+
+                        pass.set_bind_group(0, &self.bg_phys, &[]);
+                        pass.set_pipeline(&self.pl_accept);
+                        pass.dispatch_workgroups(vx, vy, 1);
                     }
-
-                    // 3. Propose + DAT truncation + accept history
-                    pass.set_bind_group(0, &self.bg_phys, &[]);
-                    pass.set_pipeline(&self.pl_propose);
-                    pass.dispatch_workgroups(vx, vy, 1);
-                    self.record_dat(&mut pass);
-
-                    pass.set_bind_group(0, &self.bg_phys, &[]);
-                    pass.set_pipeline(&self.pl_accept);
-                    pass.dispatch_workgroups(vx, vy, 1);
                 }
 
                 // Final residual gradient evaluation & velocity update
@@ -1755,6 +2175,7 @@ impl NedoSolver {
         if self.cfg.enable_dat && has_contact {
             timed("dat", &mut enc, &|p| self.record_dat(p));
         }
+        let mut cheb_iter = 0u32;
         for iter in 0..iters {
             if has_contact
                 && self.cfg.detect_every_iters > 0
@@ -1767,6 +2188,7 @@ impl NedoSolver {
                     p.dispatch_workgroups(vx, vy, 1);
                     self.record_detect(p);
                 });
+                cheb_iter = 0;
             }
             timed("eval_elem", &mut enc, &|p| {
                 p.set_bind_group(0, &self.bg_phys, &[]);
@@ -1784,28 +2206,56 @@ impl NedoSolver {
                 p.set_pipeline(&self.pl_reduce);
                 p.dispatch_workgroups(self.n_parts, 1, 1);
             });
-            for bg_oct in &self.bg_net_octs {
+            if self.cfg.reflection_equivariance {
+                for bg_oct in &self.bg_net_octs {
+                    timed("encode", &mut enc, &|p| {
+                        p.set_bind_group(0, bg_oct, &[]);
+                        p.set_pipeline(&self.pl_encode);
+                        p.dispatch_workgroups(tx, ty, 1);
+                    });
+                    timed("update", &mut enc, &|p| {
+                        p.set_bind_group(0, bg_oct, &[]);
+                        p.set_pipeline(&self.pl_update);
+                        p.dispatch_workgroups(tx, ty, 1);
+                    });
+                    timed("scale", &mut enc, &|p| {
+                        p.set_bind_group(0, bg_oct, &[]);
+                        p.set_pipeline(&self.pl_scale);
+                        p.dispatch_workgroups(1, 1, 1);
+                    });
+                }
+            } else {
                 timed("encode", &mut enc, &|p| {
-                    p.set_bind_group(0, bg_oct, &[]);
+                    p.set_bind_group(0, &self.bg_net, &[]);
                     p.set_pipeline(&self.pl_encode);
                     p.dispatch_workgroups(tx, ty, 1);
                 });
                 timed("update", &mut enc, &|p| {
-                    p.set_bind_group(0, bg_oct, &[]);
+                    p.set_bind_group(0, &self.bg_net, &[]);
                     p.set_pipeline(&self.pl_update);
                     p.dispatch_workgroups(tx, ty, 1);
                 });
                 timed("scale", &mut enc, &|p| {
-                    p.set_bind_group(0, bg_oct, &[]);
+                    p.set_bind_group(0, &self.bg_net, &[]);
                     p.set_pipeline(&self.pl_scale);
                     p.dispatch_workgroups(1, 1, 1);
                 });
             }
+            let cur_cheb_iter = cheb_iter;
             timed("propose", &mut enc, &|p| {
                 p.set_bind_group(0, &self.bg_phys, &[]);
                 p.set_pipeline(&self.pl_propose);
                 p.dispatch_workgroups(vx, vy, 1);
+                if let (Some(pl_ch), Some(bg_ch)) = (&self.pl_cheb, &self.bg_cheb) {
+                    let off = cur_cheb_iter.min(self.cheb_slots - 1) * self.cheb_stride;
+                    p.set_bind_group(0, bg_ch, &[off]);
+                    p.set_pipeline(pl_ch);
+                    p.dispatch_workgroups(vx, vy, 1);
+                }
             });
+            if self.pl_cheb.is_some() {
+                cheb_iter += 1;
+            }
             if self.cfg.enable_dat && has_contact {
                 timed("dat", &mut enc, &|p| self.record_dat(p));
             }

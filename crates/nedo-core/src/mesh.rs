@@ -2,12 +2,22 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Problem, material, topology, and scene definitions for `nedo-core`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::gpu::NedoError;
 
-/// Cloth elasticity model: either upstream NeDO isotropic StVK/Neo-Hookean or
-/// exact orthotropic C2D plane-stress (with optional Choi–Ko post-buckling).
+/// Rest dihedral angle mode for cloth bending hinges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RestAngle {
+    /// Unfolded flat rest state (`theta0 = 0`).
+    #[default]
+    Flat,
+    /// Preserve initial 3D dihedral angle when both adjacent triangles share this mode.
+    FromPositions,
+}
+
+/// Cloth elasticity model: orthotropic C2D plane-stress with optional
+/// post-buckling compressive scaling and directional dihedral bending.
 #[derive(Clone, Copy, Debug)]
 pub struct ClothMaterial {
     /// Orthotropic plane-stress stiffness `C2D = (c11, c22, c12, c66)` (N/m).
@@ -26,6 +36,8 @@ pub struct ClothMaterial {
     pub bend_bias: f64,
     /// Bending damping (N·m·s/m).
     pub kappa_bend: f64,
+    /// Rest dihedral angle policy.
+    pub rest_angle: RestAngle,
     /// Areal density (kg/m²).
     pub density: f64,
     /// Friction coefficient.
@@ -47,6 +59,7 @@ impl ClothMaterial {
             bend_weft: bend,
             bend_bias: bend,
             kappa_bend: 0.0,
+            rest_angle: RestAngle::Flat,
             density,
             friction: 0.6,
         }
@@ -149,6 +162,8 @@ pub struct SimConfig {
     pub self_contact: bool,
     pub cloth_contact_radius: f64,
     pub cloth_contact_stiffness: f64,
+    /// Self-contact normal approach damping (N·s/m).
+    pub cloth_contact_damping: f64,
     pub cloth_friction: f64,
     pub friction_eps: f64,
     pub query_radius: f64,
@@ -157,6 +172,18 @@ pub struct SimConfig {
     pub detect_every_iters: u32,
     pub init_mode: InitMode,
     pub initial_scale: f32,
+    /// Opt-in 8-octant reflection averaging of the neural step (8x network cost; default `false`).
+    pub reflection_equivariance: bool,
+    /// Topological BFS exclusion depth for self-contact (default `2`).
+    pub self_contact_topo_depth: u32,
+    /// Enable edge-edge self-contact detection/forces (default `true`).
+    pub enable_ee_self_contact: bool,
+    /// Optional Chebyshev semi-iterative spectral radius `rho in (0, 1)` (default `None`).
+    pub chebyshev_rho: Option<f64>,
+    /// Blend aligned neural direction into local block-Newton steps (default `true`).
+    pub use_neural_direction: bool,
+    /// Use vertex-colored Gauss-Seidel sweeps (`1.0 * H^-1 (-g)` per color) instead of simultaneous Jacobi updates (default `false`).
+    pub colored_gauss_seidel: bool,
 }
 
 impl Default for SimConfig {
@@ -169,6 +196,7 @@ impl Default for SimConfig {
             self_contact: true,
             cloth_contact_radius: 0.002,
             cloth_contact_stiffness: 1.0e3,
+            cloth_contact_damping: 0.0,
             cloth_friction: 0.6,
             friction_eps: 0.01,
             query_radius: 0.008,
@@ -177,6 +205,12 @@ impl Default for SimConfig {
             detect_every_iters: 5,
             init_mode: InitMode::Inertia,
             initial_scale: crate::weights::INITIAL_SCALE,
+            reflection_equivariance: false,
+            self_contact_topo_depth: 2,
+            enable_ee_self_contact: true,
+            chebyshev_rho: None,
+            use_neural_direction: true,
+            colored_gauss_seidel: false,
         }
     }
 }
@@ -201,9 +235,15 @@ pub struct Problem {
     pub springs: Vec<Spring>,
     pub seams: Vec<SeamSample>,
     pub compliant_attachments: Vec<CompliantAttachment>,
+    /// Optional release time (s) per compliant attachment (`None`/negative/inf = active forever).
+    pub attachment_release: Vec<f64>,
     /// Optional pressure load per cloth triangle (Pa).
     pub pressure: Vec<f64>,
+    /// Optional `[ramp_start_s, ramp_duration_s]` per cloth triangle for pressure loads.
+    pub pressure_ramp: Vec<[f64; 2]>,
     pub colliders: Vec<ColliderMesh>,
+    /// Optional per-collider normal approach damping (N·s/m), parallel to `colliders`.
+    pub collider_damping: Vec<f64>,
     /// Optional ground plane at `y = ground_y`.
     pub ground_y: Option<f64>,
     pub ground_stiffness: f64,
@@ -253,10 +293,139 @@ pub struct Topology {
     pub vert_cons: Csr,
     /// Vertex -> seam-partner vertices excluded from cloth-cloth self-contact.
     pub seam_excl: Csr,
+    /// Vertex coloring CSR offsets (`num_colors + 1`) into `color_verts`.
+    pub color_offsets: Vec<u32>,
+    /// Vertices grouped by independent color.
+    pub color_verts: Vec<u32>,
+    /// Color index assigned to each vertex `0..n_verts`.
+    pub vert_colors: Vec<u32>,
+}
+
+fn compute_vertex_coloring(
+    n: usize,
+    tris: &[[u32; 3]],
+    hinges: &[[u32; 4]],
+    tets: &[[u32; 4]],
+    springs: &[Spring],
+    seams: &[SeamSample],
+) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let mut adj: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut add_clique = |verts: &[u32]| {
+        for (i, &a) in verts.iter().enumerate() {
+            for &b in verts.iter().skip(i + 1) {
+                if a != b {
+                    adj[a as usize].push(b);
+                    adj[b as usize].push(a);
+                }
+            }
+        }
+    };
+    for tri in tris {
+        add_clique(tri);
+    }
+    for h in hinges {
+        add_clique(h);
+    }
+    for tet in tets {
+        add_clique(tet);
+    }
+    for sp in springs {
+        add_clique(&[sp.a, sp.b]);
+    }
+    for sm in seams {
+        let mut verts = Vec::with_capacity(6);
+        for c in 0..3 {
+            if sm.bary_a[c] > 1e-4 {
+                verts.push(sm.tri_a[c]);
+            }
+        }
+        for c in 0..3 {
+            if sm.bary_b[c] > 1e-4 {
+                verts.push(sm.tri_b[c]);
+            }
+        }
+        if verts.len() < 2 {
+            verts.clear();
+            verts.extend_from_slice(&sm.tri_a);
+            verts.extend_from_slice(&sm.tri_b);
+        }
+        add_clique(&verts);
+    }
+    for row in &mut adj {
+        row.sort_unstable();
+        row.dedup();
+    }
+    let mut order: Vec<u32> = (0..n as u32).collect();
+    order.sort_unstable_by(|&a, &b| {
+        adj[b as usize]
+            .len()
+            .cmp(&adj[a as usize].len())
+            .then_with(|| a.cmp(&b))
+    });
+    let mut vert_colors = vec![u32::MAX; n];
+    let mut used_stamp: Vec<u32> = Vec::new();
+    let mut stamp = 0u32;
+    let mut max_color = 0usize;
+    for &v in &order {
+        stamp += 1;
+        for &nb in &adj[v as usize] {
+            let c = vert_colors[nb as usize];
+            if c != u32::MAX {
+                let ci = c as usize;
+                if ci >= used_stamp.len() {
+                    used_stamp.resize(ci + 1, 0);
+                }
+                used_stamp[ci] = stamp;
+            }
+        }
+        let mut chosen = 0usize;
+        while chosen < used_stamp.len() && used_stamp[chosen] == stamp {
+            chosen += 1;
+        }
+        vert_colors[v as usize] = chosen as u32;
+        max_color = max_color.max(chosen + 1);
+    }
+    let num_colors = max_color.max(1);
+    let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); num_colors];
+    for (v, &c) in vert_colors.iter().enumerate() {
+        buckets[c as usize].push(v as u32);
+    }
+    let mut color_offsets = Vec::with_capacity(num_colors + 1);
+    let mut color_verts = Vec::with_capacity(n);
+    color_offsets.push(0);
+    for b in buckets {
+        color_verts.extend_from_slice(&b);
+        color_offsets.push(color_verts.len() as u32);
+    }
+    (color_offsets, color_verts, vert_colors)
+}
+
+fn dihedral_angle_f64(o0: [f64; 3], o1: [f64; 3], p: [f64; 3], q: [f64; 3]) -> Option<f64> {
+    let p0 = glam::DVec3::from_array(o0);
+    let p1 = glam::DVec3::from_array(o1);
+    let pp = glam::DVec3::from_array(p);
+    let pq = glam::DVec3::from_array(q);
+    let e = pq - pp;
+    let le = e.length();
+    let n1 = (pp - p0).cross(pq - p0);
+    let n2 = (pq - p1).cross(pp - p1);
+    let l1 = n1.length();
+    let l2 = n2.length();
+    if le < 1e-6 || l1 < 1e-6 || l2 < 1e-6 {
+        return None;
+    }
+    let eh = e / le;
+    let u1 = n1 / l1;
+    let u2 = n2 / l2;
+    Some(u1.cross(u2).dot(eh).atan2(u1.dot(u2)))
 }
 
 impl Topology {
     pub fn build(prob: &Problem) -> Result<Self, NedoError> {
+        Self::build_with_depth(prob, 2)
+    }
+
+    pub fn build_with_depth(prob: &Problem, k_topo: u32) -> Result<Self, NedoError> {
         let n = prob.positions.len();
         if n == 0 {
             return Err(NedoError::InvalidInput("problem has zero vertices".into()));
@@ -376,22 +545,38 @@ impl Topology {
                     .tri_material
                     .get(t1 as usize)
                     .and_then(|&mi| prob.materials.get(mi as usize));
-                let b_val = match (m0, m1) {
-                    (Some(a), Some(b)) => 0.5 * (dir_bend(a, t0) + dir_bend(b, t1)),
-                    (Some(a), None) => dir_bend(a, t0),
-                    (None, Some(b)) => dir_bend(b, t1),
-                    _ => 0.0,
-                };
-                let kap_val = match (m0, m1) {
-                    (Some(a), Some(b)) => 0.5 * (a.kappa_bend + b.kappa_bend),
-                    (Some(a), None) | (None, Some(a)) => a.kappa_bend,
-                    _ => 0.0,
+                let b0 = m0.map(|a| dir_bend(a, t0)).unwrap_or(0.0);
+                let b1 = m1.map(|b| dir_bend(b, t1)).unwrap_or(0.0);
+                let (b_val, kap_val, theta0) = match (m0, m1) {
+                    (Some(a), Some(b)) => match (a.rest_angle, b.rest_angle) {
+                        (RestAngle::FromPositions, RestAngle::FromPositions) => (
+                            0.5 * (b0 + b1),
+                            0.5 * (a.kappa_bend + b.kappa_bend),
+                            dihedral_angle_f64(
+                                prob.positions[o0 as usize],
+                                prob.positions[o1 as usize],
+                                prob.positions[p as usize],
+                                prob.positions[q as usize],
+                            )
+                            .unwrap_or(0.0),
+                        ),
+                        (RestAngle::Flat, RestAngle::Flat) => (
+                            0.5 * (b0 + b1),
+                            0.5 * (a.kappa_bend + b.kappa_bend),
+                            0.0,
+                        ),
+                        (RestAngle::Flat, RestAngle::FromPositions) => (b0, a.kappa_bend, 0.0),
+                        (RestAngle::FromPositions, RestAngle::Flat) => (b1, b.kappa_bend, 0.0),
+                    },
+                    (Some(a), None) => (b0, a.kappa_bend, 0.0),
+                    (None, Some(b)) => (b1, b.kappa_bend, 0.0),
+                    _ => (0.0, 0.0, 0.0),
                 };
                 // Discrete hinge stiffness k_B = B * len0 / area_e (so energy = 0.5 * B * len0^2 / area_e * theta^2)
                 let kb = b_val * l0 / area_e;
                 let kap = kap_val * l0 / area_e;
                 hinge_len0.push(l0.max(1e-6) as f32);
-                hinge_theta0.push(0.0);
+                hinge_theta0.push(theta0 as f32);
                 hinge_kb.push(kb as f32);
                 hinge_kappa_b.push(kap as f32);
             }
@@ -399,7 +584,17 @@ impl Topology {
 
         // Constraint adjacency: kind 0 = spring, 1 = seam, 2 = compliant attachment.
         let mut vc_adj: Vec<Vec<u32>> = vec![Vec::new(); n];
-        let mut seam_excl_sets: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); n];
+        let mut excl_adj: Vec<Vec<u32>> = vec![Vec::new(); n];
+        for &[ea, eb] in &edges {
+            if ea != eb {
+                excl_adj[ea as usize].push(eb);
+                excl_adj[eb as usize].push(ea);
+            }
+        }
+        let mut explicit_excl: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); n];
+        for (i, set) in explicit_excl.iter_mut().enumerate() {
+            set.insert(i as u32);
+        }
         for (si, sp) in prob.springs.iter().enumerate() {
             let (a, b) = (sp.a as usize, sp.b as usize);
             if a >= n || b >= n {
@@ -411,6 +606,10 @@ impl Topology {
             vc_adj[b].push((1u32 << 27) | (si as u32));
             nbr_sets[a].insert(sp.b);
             nbr_sets[b].insert(sp.a);
+            if a != b {
+                excl_adj[a].push(sp.b);
+                excl_adj[b].push(sp.a);
+            }
         }
         for (si, sm) in prob.seams.iter().enumerate() {
             for c in 0..3 {
@@ -424,45 +623,18 @@ impl Topology {
                 vc_adj[va].push((1u32 << 30) | ((c as u32) << 27) | (si as u32));
                 vc_adj[vb].push((1u32 << 30) | (((c + 3) as u32) << 27) | (si as u32));
             }
-            let mut active_a: Vec<u32> = (0..3)
-                .filter(|&c| sm.bary_a[c] > 1e-4)
-                .map(|c| sm.tri_a[c])
-                .collect();
-            if active_a.is_empty() {
-                active_a.extend_from_slice(&sm.tri_a);
-            }
-            let mut active_b: Vec<u32> = (0..3)
-                .filter(|&c| sm.bary_b[c] > 1e-4)
-                .map(|c| sm.tri_b[c])
-                .collect();
-            if active_b.is_empty() {
-                active_b.extend_from_slice(&sm.tri_b);
-            }
-            for &va in &active_a {
-                for &vb in &active_b {
+            for &va in &sm.tri_a {
+                for &vb in &sm.tri_b {
                     if va != vb {
-                        seam_excl_sets[va as usize].insert(vb);
-                        seam_excl_sets[vb as usize].insert(va);
+                        explicit_excl[va as usize].insert(vb);
+                        explicit_excl[vb as usize].insert(va);
+                        excl_adj[va as usize].push(vb);
+                        excl_adj[vb as usize].push(va);
+                        nbr_sets[va as usize].insert(vb);
+                        nbr_sets[vb as usize].insert(va);
                     }
                 }
             }
-            // Bridge sewn panels in the 1-ring GNN graph via each side's dominant vertex.
-            let dom_a = sm
-                .bary_a
-                .iter()
-                .enumerate()
-                .max_by(|x, y| x.1.total_cmp(y.1))
-                .map(|(i, _)| sm.tri_a[i])
-                .unwrap_or(sm.tri_a[0]);
-            let dom_b = sm
-                .bary_b
-                .iter()
-                .enumerate()
-                .max_by(|x, y| x.1.total_cmp(y.1))
-                .map(|(i, _)| sm.tri_b[i])
-                .unwrap_or(sm.tri_b[0]);
-            nbr_sets[dom_a as usize].insert(dom_b);
-            nbr_sets[dom_b as usize].insert(dom_a);
         }
         for (ai, att) in prob.compliant_attachments.iter().enumerate() {
             let v = att.vertex as usize;
@@ -474,14 +646,59 @@ impl Topology {
             vc_adj[v].push((2u32 << 30) | (ai as u32));
         }
 
+        for row in &mut excl_adj {
+            row.sort_unstable();
+            row.dedup();
+        }
+        let mut seam_excl_adj: Vec<Vec<u32>> = vec![Vec::new(); n];
+        if k_topo == 0 {
+            for (s, set) in explicit_excl.into_iter().enumerate() {
+                seam_excl_adj[s] = set.into_iter().collect();
+            }
+        } else {
+            let mut dist = vec![u32::MAX; n];
+            let mut touched: Vec<u32> = Vec::new();
+            let mut queue = VecDeque::new();
+            for (s, dst) in seam_excl_adj.iter_mut().enumerate() {
+                let mut row: Vec<u32> = explicit_excl[s].iter().copied().collect();
+                dist[s] = 0;
+                touched.push(s as u32);
+                queue.push_back(s as u32);
+                while let Some(u) = queue.pop_front() {
+                    row.push(u);
+                    let du = dist[u as usize];
+                    if du == k_topo {
+                        continue;
+                    }
+                    for &w in &excl_adj[u as usize] {
+                        if dist[w as usize] == u32::MAX {
+                            dist[w as usize] = du + 1;
+                            touched.push(w);
+                            queue.push_back(w);
+                        }
+                    }
+                }
+                for t in touched.drain(..) {
+                    dist[t as usize] = u32::MAX;
+                }
+                row.sort_unstable();
+                row.dedup();
+                *dst = row;
+            }
+        }
+
         let graph_adj: Vec<Vec<u32>> = nbr_sets
             .into_iter()
             .map(|s| s.into_iter().collect())
             .collect();
-        let seam_excl_adj: Vec<Vec<u32>> = seam_excl_sets
-            .into_iter()
-            .map(|s| s.into_iter().collect())
-            .collect();
+        let (color_offsets, color_verts, vert_colors) = compute_vertex_coloring(
+            n,
+            &prob.tris,
+            &hinges,
+            &prob.tets,
+            &prob.springs,
+            &prob.seams,
+        );
 
         Ok(Topology {
             n_verts: n as u32,
@@ -497,6 +714,9 @@ impl Topology {
             vert_tets: Csr::from_adj(n, &vtet_adj),
             vert_cons: Csr::from_adj(n, &vc_adj),
             seam_excl: Csr::from_adj(n, &seam_excl_adj),
+            color_offsets,
+            color_verts,
+            vert_colors,
         })
     }
 }

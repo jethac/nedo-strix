@@ -1174,3 +1174,75 @@ fn stiff_seamed_waistband_holds_on_tapered_cone() {
         st.velocity_max
     );
 }
+
+#[test]
+fn colored_gs_speed_and_colors() {
+    let gpu = NedoGpu::new_headless().expect("gpu");
+    let cloth = ClothMaterial::isotropic(1200.0, 400.0, 1e-5, 0.25);
+    let nx = 152usize;
+    let ny = 152usize;
+    let n = nx * ny;
+    let mut pos = Vec::with_capacity(n);
+    let mut uv = Vec::with_capacity(n);
+    let mut pinned = vec![false; n];
+    for j in 0..ny {
+        for i in 0..nx {
+            let u = i as f64 * 0.01;
+            let v = j as f64 * 0.01;
+            pos.push([u, 2.0 - v, 0.0]);
+            uv.push([u, v]);
+            if j == 0 && (i == 0 || i + 1 == nx) {
+                pinned[j * nx + i] = true;
+            }
+        }
+    }
+    let mut tris = Vec::with_capacity((nx - 1) * (ny - 1) * 2);
+    for j in 0..ny - 1 {
+        for i in 0..nx - 1 {
+            let a = (j * nx + i) as u32;
+            let b = a + 1;
+            let c = a + nx as u32;
+            let d = c + 1;
+            tris.push([a, b, d]);
+            tris.push([a, d, c]);
+        }
+    }
+    let prob = Problem {
+        positions: pos,
+        velocities: vec![[0.0; 3]; n],
+        masses: lumped_cloth_masses(n, &tris, &uv, 0.12),
+        pinned,
+        tris,
+        uv,
+        materials: vec![cloth],
+        ..Default::default()
+    };
+    let topo = nedo_core::Topology::build_with_depth(&prob, 2).unwrap();
+    let cfg = SimConfig {
+        dt: 1.0 / 360.0,
+        iterations: 36,
+        self_contact: true,
+        enable_dat: true,
+        enable_ee_self_contact: false,
+        detect_every_iters: 0,
+        chebyshev_rho: Some(0.92),
+        colored_gauss_seidel: true,
+        ..Default::default()
+    };
+    let mut solver = NedoSolver::new(gpu, &prob, cfg).expect("solver");
+    solver.step_many(2);
+    solver.gpu.sync();
+    let t0 = std::time::Instant::now();
+    solver.step_many(10);
+    solver.gpu.sync();
+    let ms = t0.elapsed().as_secs_f64() * 1e3 / 10.0;
+    let st = solver.read_stats().expect("stats");
+    eprintln!(
+        "23K verts 36-it GS: colors={} ms/step={:.2} vt={} nf={}",
+        topo.color_offsets.len() - 1,
+        ms,
+        st.vt_pairs,
+        st.nonfinite
+    );
+    assert_eq!(st.nonfinite, 0);
+}

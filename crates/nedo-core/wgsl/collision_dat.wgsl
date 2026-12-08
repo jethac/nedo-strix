@@ -28,6 +28,10 @@ struct ContactParams {
     self_contact: u32,
     enable_dat: u32,
     max_vt_pairs: u32,
+    cloth_damping: f32,
+    off_col_cands: u32,
+    off_vert_vt: u32,
+    off_vert_ee: u32,
 }
 
 // Binding layout (8 storage buffers <= WebGPU baseline):
@@ -73,14 +77,17 @@ struct HashLayout {
     max_ee_pairs: u32,
     off_se_off: u32,
     off_se_items: u32,
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
+    off_vt_hess: u32,
+    off_col_params: u32,
+    off_color_verts: u32,
 }
 
 const VT_GRAD_SCALE: f32 = 65536.0;
 const VT_GRAD_INV_SCALE: f32 = 1.0 / 65536.0;
 const VT_GRAD_CLAMP: f32 = 4096.0;
+const MAX_VERT_VT: u32 = 56u;
+const MAX_VERT_EE: u32 = 16u;
+const MAX_COL_CANDS: u32 = 12u;
 
 @group(0) @binding(0) var<uniform> ccfg: ContactParams;
 @group(0) @binding(1) var<uniform> hlay: HashLayout;
@@ -111,13 +118,14 @@ fn hash_col_cell(cx: i32, cy: i32, cz: i32) -> u32 {
     return (hx ^ hy ^ hz) & hlay.col_hash_mask;
 }
 
-fn is_seam_linked(u: u32, v: u32) -> bool {
-    let s0 = topo[hlay.off_se_off + u];
-    let s1 = topo[hlay.off_se_off + u + 1u];
-    for (var k = s0; k < s1; k++) {
-        if (topo[hlay.off_se_items + k] == v) {
-            return true;
-        }
+fn is_excluded(u: u32, v: u32) -> bool {
+    var lo = topo[hlay.off_se_off + u];
+    var hi = topo[hlay.off_se_off + u + 1u];
+    while (lo < hi) {
+        let mid = (lo + hi) >> 1u;
+        let val = topo[hlay.off_se_items + mid];
+        if (val == v) { return true; }
+        if (val < v) { lo = mid + 1u; } else { hi = mid; }
     }
     return false;
 }
@@ -231,14 +239,9 @@ fn ramp_factor(time_s: f32, start: f32, dur: f32) -> f32 {
     return select(1.0, 0.0, time_s < start);
 }
 
-@compute @workgroup_size(64)
-fn eval_constraints_grad(
-    @builtin(global_invocation_id) gid: vec3<u32>,
-    @builtin(num_workgroups) nwg: vec3<u32>,
-) {
-    let i = lin_id(gid, nwg);
+fn eval_vertex_constraints(i: u32) {
     let n = ccfg.n_verts;
-    if (i >= n || pos[i].w <= 0.0) { return; }
+    if (pos[i].w <= 0.0) { return; }
 
     let c0 = topo[hlay.off_vc_off + i];
     let c1 = topo[hlay.off_vc_off + i + 1u];
@@ -264,23 +267,24 @@ fn eval_constraints_grad(
             let pa = pos[ia].xyz;
             let pb = pos[ib].xyz;
             let d = pa - pb;
-            let vrel = ((pa - state_buf[ia].xyz) - (pb - state_buf[ib].xyz)) * ccfg.inv_h;
             let rest_len = s0.z;
             let stiff = s0.w;
             let damp = s1.x;
             let k_tot = stiff + damp * ccfg.inv_h;
             var g_a = vec3<f32>(0.0);
             if (rest_len <= 1.0e-9) {
+                let vrel = ((pa - state_buf[ia].xyz) - (pb - state_buf[ib].xyz)) * ccfg.inv_h;
                 g_a = stiff * d + damp * vrel;
                 h_diag = h_diag + vec3<f32>(k_tot);
             } else {
-                let len = length(d);
-                if (len > 1.0e-8) {
-                    let dir = d / len;
-                    g_a = (stiff * (len - rest_len) + damp * dot(vrel, dir)) * dir;
-                    h_diag = h_diag + k_tot * (dir * dir);
-                    h_off = h_off + k_tot * vec3<f32>(dir.x * dir.y, dir.x * dir.z, dir.y * dir.z);
-                }
+                let len = max(length(d), 1.0e-8);
+                let dir = d / len;
+                let lt = max(length(state_buf[ia].xyz - state_buf[ib].xyz), 1.0e-8);
+                g_a = (stiff * (len - rest_len) + damp * (len - lt) * ccfg.inv_h) * dir;
+                let k_trans = stiff * max(1.0 - rest_len / len, 0.0);
+                let k_ax = k_tot - k_trans;
+                h_diag = h_diag + vec3<f32>(k_trans) + k_ax * (dir * dir);
+                h_off = h_off + k_ax * vec3<f32>(dir.x * dir.y, dir.x * dir.z, dir.y * dir.z);
             }
             if (slot == 0u) {
                 g_acc = g_acc + g_a;
@@ -319,7 +323,6 @@ fn eval_constraints_grad(
             let pta = wa.x * state_buf[a0].xyz + wa.y * state_buf[a1].xyz + wa.z * state_buf[a2].xyz;
             let ptb = wb.x * state_buf[b0].xyz + wb.y * state_buf[b1].xyz + wb.z * state_buf[b2].xyz;
             let d = pa - pb;
-            let vrel = ((pa - pta) - (pb - ptb)) * ccfg.inv_h;
             let rest_len = s1.z;
             var g_pa = vec3<f32>(0.0);
             var w = 0.0;
@@ -329,18 +332,21 @@ fn eval_constraints_grad(
             else if (slot == 3u) { w = -wb.x; }
             else if (slot == 4u) { w = -wb.y; }
             else { w = -wb.z; }
-            let k_w = w * w * (stiff + damp * ccfg.inv_h);
+            let ww = w * w;
+            let k_tot = stiff + damp * ccfg.inv_h;
             if (rest_len <= 1.0e-9) {
+                let vrel = ((pa - pta) - (pb - ptb)) * ccfg.inv_h;
                 g_pa = stiff * d + damp * vrel;
-                h_diag = h_diag + vec3<f32>(k_w);
+                h_diag = h_diag + vec3<f32>(ww * k_tot);
             } else {
-                let len = length(d);
-                if (len > 1.0e-8) {
-                    let dir = d / len;
-                    g_pa = (stiff * (len - rest_len) + damp * dot(vrel, dir)) * dir;
-                    h_diag = h_diag + k_w * (dir * dir);
-                    h_off = h_off + k_w * vec3<f32>(dir.x * dir.y, dir.x * dir.z, dir.y * dir.z);
-                }
+                let len = max(length(d), 1.0e-8);
+                let dir = d / len;
+                let lt = max(length(pta - ptb), 1.0e-8);
+                g_pa = (stiff * (len - rest_len) + damp * (len - lt) * ccfg.inv_h) * dir;
+                let k_trans = stiff * max(1.0 - rest_len / len, 0.0);
+                let k_ax = k_tot - k_trans;
+                h_diag = h_diag + ww * (vec3<f32>(k_trans) + k_ax * (dir * dir));
+                h_off = h_off + (ww * k_ax) * vec3<f32>(dir.x * dir.y, dir.x * dir.z, dir.y * dir.z);
             }
             g_acc = g_acc + w * g_pa;
         } else {
@@ -348,6 +354,7 @@ fn eval_constraints_grad(
             let base = hlay.off_attach + idx * 2u;
             let a0 = cons_buf[base];
             let a1 = cons_buf[base + 1u];
+            if (a1.w >= 0.0 && ccfg.time_s >= a1.w) { continue; }
             let rf = ramp_factor(ccfg.time_s, a1.y, a1.z);
             let stiff = a1.x * rf;
             if (stiff > 0.0) {
@@ -362,6 +369,16 @@ fn eval_constraints_grad(
     let ho = state_buf[6u * n + i];
     state_buf[5u * n + i] = vec4<f32>(hd.xyz + h_diag, hd.w + h_off.x);
     state_buf[6u * n + i] = vec4<f32>(ho.x + h_off.y, ho.y + h_off.z, ho.z, ho.w);
+}
+
+@compute @workgroup_size(64)
+fn eval_constraints_grad(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let i = lin_id(gid, nwg);
+    if (i >= ccfg.n_verts) { return; }
+    eval_vertex_constraints(i);
 }
 
 // ---------- Spatial-Hash Clear & Insert (cloth triangles for VT self-contact) ----------
@@ -384,10 +401,40 @@ fn hash_clear(
     }
     if (i < ccfg.n_verts) {
         atomicStore(&hash_buf[hlay.off_dat + i], 0x3f800000u); // 1.0f
+        if (ccfg.off_vert_vt != 0u) {
+            atomicStore(&hash_buf[ccfg.off_vert_vt + i], 0u);
+        }
+        if (ccfg.off_vert_ee != 0u) {
+            atomicStore(&hash_buf[ccfg.off_vert_ee + i], 0u);
+        }
         let gbase = hlay.off_vt_grad + i * 3u;
         atomicStore(&hash_buf[gbase], 0u);
         atomicStore(&hash_buf[gbase + 1u], 0u);
         atomicStore(&hash_buf[gbase + 2u], 0u);
+        let hbase = hlay.off_vt_hess + i * 6u;
+        for (var k = 0u; k < 6u; k++) {
+            atomicStore(&hash_buf[hbase + k], 0u);
+        }
+    }
+}
+
+fn push_vert_vt(u: u32, v: u32, ti: u32, role: u32) {
+    let slot = atomicAdd(&hash_buf[ccfg.off_vert_vt + u], 1u);
+    if (slot < MAX_VERT_VT) {
+        let idx = ccfg.off_vert_vt + ccfg.n_verts + (u * MAX_VERT_VT + slot) * 2u;
+        atomicStore(&hash_buf[idx], v);
+        atomicStore(&hash_buf[idx + 1u], (ti << 2u) | role);
+    }
+}
+
+fn push_vert_ee(u: u32, ea0: u32, ea1: u32, eb0: u32, eb1: u32, role: u32) {
+    let slot = atomicAdd(&hash_buf[ccfg.off_vert_ee + u], 1u);
+    if (slot < MAX_VERT_EE) {
+        let idx = ccfg.off_vert_ee + ccfg.n_verts + (u * MAX_VERT_EE + slot) * 4u;
+        atomicStore(&hash_buf[idx], ea0);
+        atomicStore(&hash_buf[idx + 1u], ea1);
+        atomicStore(&hash_buf[idx + 2u], eb0);
+        atomicStore(&hash_buf[idx + 3u], (eb1 << 2u) | role);
     }
 }
 
@@ -429,9 +476,6 @@ fn detect_vt_pairs(
     let n = ccfg.n_verts;
     if (v >= n || ccfg.self_contact == 0u) { return; }
     let pv = state_buf[n + v].xyz; // xref
-    let v_se0 = topo[hlay.off_se_off + v];
-    let v_se1 = topo[hlay.off_se_off + v + 1u];
-    let has_se = v_se0 < v_se1;
     let pad = vec3<f32>(ccfg.query_radius);
     let cmin = vec3<i32>(floor((pv - pad) * ccfg.inv_cell));
     let cmax = min(vec3<i32>(floor((pv + pad) * ccfg.inv_cell)), cmin + vec3<i32>(2));
@@ -445,19 +489,8 @@ fn detect_vt_pairs(
                 for (var s = 0u; s < cnt; s++) {
                     let ti = atomicLoad(&hash_buf[base + s]);
                     let t = cloth_tris[ti];
-                    // Skip self-incident triangles and seam-linked partner triangles
-                    if (t.x == v || t.y == v || t.z == v) { continue; }
-                    if (has_se) {
-                        var skip = false;
-                        for (var k = v_se0; k < v_se1; k++) {
-                            let sv = topo[hlay.off_se_items + k];
-                            if (sv == t.x || sv == t.y || sv == t.z) {
-                                skip = true;
-                                break;
-                            }
-                        }
-                        if (skip) { continue; }
-                    }
+                    // Skip self, 2-ring mesh neighbors, and seam-linked partner triangles
+                    if (is_excluded(v, t.x) || is_excluded(v, t.y) || is_excluded(v, t.z)) { continue; }
                     let a = state_buf[n + t.x].xyz;
                     let b = state_buf[n + t.y].xyz;
                     let c = state_buf[n + t.z].xyz;
@@ -475,6 +508,12 @@ fn detect_vt_pairs(
                     if (pid < ccfg.max_vt_pairs) {
                         atomicStore(&hash_buf[hlay.off_pairs + 2u + pid * 2u], v);
                         atomicStore(&hash_buf[hlay.off_pairs + 2u + pid * 2u + 1u], ti);
+                    }
+                    if (ccfg.off_vert_vt != 0u) {
+                        push_vert_vt(v, v, ti, 0u);
+                        push_vert_vt(t.x, v, ti, 1u);
+                        push_vert_vt(t.y, v, ti, 2u);
+                        push_vert_vt(t.z, v, ti, 3u);
                     }
                 }
             }
@@ -532,8 +571,6 @@ fn detect_ee_pairs(
     if (e0 >= hlay.n_edges || ccfg.self_contact == 0u || hlay.max_ee_pairs == 0u) { return; }
     let n = ccfg.n_verts;
     let ed0 = cloth_tris[hlay.off_edges + e0];
-    let has_se0 = topo[hlay.off_se_off + ed0.x] < topo[hlay.off_se_off + ed0.x + 1u]
-        || topo[hlay.off_se_off + ed0.y] < topo[hlay.off_se_off + ed0.y + 1u];
     let p0 = state_buf[n + ed0.x].xyz;
     let q0 = state_buf[n + ed0.y].xyz;
     let lo0 = min(p0, q0);
@@ -553,8 +590,7 @@ fn detect_ee_pairs(
                     let e1 = atomicLoad(&hash_buf[base + s]);
                     if (e1 <= e0) { continue; }
                     let ed1 = cloth_tris[hlay.off_edges + e1];
-                    if (ed0.x == ed1.x || ed0.x == ed1.y || ed0.y == ed1.x || ed0.y == ed1.y) { continue; }
-                    if (has_se0 && (is_seam_linked(ed0.x, ed1.x) || is_seam_linked(ed0.x, ed1.y) || is_seam_linked(ed0.y, ed1.x) || is_seam_linked(ed0.y, ed1.y))) { continue; }
+                    if (is_excluded(ed0.x, ed1.x) || is_excluded(ed0.x, ed1.y) || is_excluded(ed0.y, ed1.x) || is_excluded(ed0.y, ed1.y)) { continue; }
                     let p1 = state_buf[n + ed1.x].xyz;
                     let q1 = state_buf[n + ed1.y].xyz;
                     let lo1 = min(p1, q1);
@@ -574,10 +610,62 @@ fn detect_ee_pairs(
                         atomicStore(&hash_buf[hlay.off_ee_pairs + 1u + pid * 2u], e0);
                         atomicStore(&hash_buf[hlay.off_ee_pairs + 1u + pid * 2u + 1u], e1);
                     }
+                    if (ccfg.off_vert_ee != 0u) {
+                        push_vert_ee(ed0.x, ed0.x, ed0.y, ed1.x, ed1.y, 0u);
+                        push_vert_ee(ed0.y, ed0.x, ed0.y, ed1.x, ed1.y, 1u);
+                        push_vert_ee(ed1.x, ed0.x, ed0.y, ed1.x, ed1.y, 2u);
+                        push_vert_ee(ed1.y, ed0.x, ed0.y, ed1.x, ed1.y, 3u);
+                    }
                 }
             }
         }
     }
+}
+
+// Returns (lam = -dE/dd, d2e = d^2E/dd^2) for C^2 piecewise quadratic+log barrier normal law.
+fn normal_law(d: f32, r: f32, k: f32) -> vec2<f32> {
+    if (r <= 0.0) {
+        if (d >= r) { return vec2<f32>(0.0); }
+        return vec2<f32>(k * (r - d), k);
+    }
+    if (d >= r) { return vec2<f32>(0.0); }
+    let tau = 0.5 * r;
+    if (d >= tau) {
+        return vec2<f32>(k * (r - d), k);
+    }
+    let dmin = min(1.0e-5, 0.5 * tau);
+    let kt2 = k * tau * tau;
+    if (d > dmin) {
+        return vec2<f32>(kt2 / d, kt2 / (d * d));
+    }
+    return vec2<f32>(-kt2 * (d - 2.0 * dmin) / (dmin * dmin), kt2 / (dmin * dmin));
+}
+
+fn atomic_add_f32(idx: u32, val: f32) {
+    if (val == 0.0) { return; }
+    var old_u = atomicLoad(&hash_buf[idx]);
+    loop {
+        let new_f = bitcast<f32>(old_u) + val;
+        let new_u = bitcast<u32>(new_f);
+        let res = atomicCompareExchangeWeak(&hash_buf[idx], old_u, new_u);
+        if (res.exchanged) { break; }
+        old_u = res.old_value;
+    }
+}
+
+fn scatter_vt_contact(v: u32, g: vec3<f32>, hd: vec3<f32>, ho: vec3<f32>) {
+    if (pos[v].w <= 0.0) { return; }
+    let gbase = hlay.off_vt_grad + v * 3u;
+    atomic_add_f32(gbase, g.x);
+    atomic_add_f32(gbase + 1u, g.y);
+    atomic_add_f32(gbase + 2u, g.z);
+    let hbase = hlay.off_vt_hess + v * 6u;
+    atomic_add_f32(hbase, hd.x);
+    atomic_add_f32(hbase + 1u, hd.y);
+    atomic_add_f32(hbase + 2u, hd.z);
+    atomic_add_f32(hbase + 3u, ho.x);
+    atomic_add_f32(hbase + 4u, ho.y);
+    atomic_add_f32(hbase + 5u, ho.z);
 }
 
 @compute @workgroup_size(64)
@@ -606,37 +694,46 @@ fn eval_ee_contact_grad(
     if (d >= r || d <= 1.0e-7) { return; }
 
     let nrm = dv / d;
-    let pen = r - d;
-    let load = ccfg.cloth_k * pen * (0.20 + pen / max(r, 1.0e-6));
+    let law = normal_law(d, r, ccfg.cloth_k);
+    let lam = law.x;
+    let d2e = law.y;
     let p0_prev = (1.0 - cs.s) * state_buf[ed0.x].xyz + cs.s * state_buf[ed0.y].xyz;
     let p1_prev = (1.0 - cs.t) * state_buf[ed1.x].xyz + cs.t * state_buf[ed1.y].xyz;
     let rel_disp = (cs.c1 - p0_prev) - (cs.c2 - p1_prev);
-    let vn = dot(rel_disp, nrm) * ccfg.inv_h;
-    let damp_n = select(0.0, -0.02 * ccfg.cloth_k * vn * (pen / max(r, 1.0e-6)), vn < 0.0);
-    var gv = -(load + damp_n) * nrm;
-    if (ccfg.cloth_mu > 0.0) {
-        gv = gv + c_friction_grad(rel_disp, nrm, ccfg.cloth_mu * load, ccfg.friction_eps_h);
+    let dn = dot(nrm, rel_disp);
+    var gv = -lam * nrm;
+    var h_n = d2e;
+    if (dn < 0.0 && ccfg.cloth_damping > 0.0) {
+        let kh = ccfg.cloth_damping * ccfg.inv_h;
+        gv = gv + (kh * dn) * nrm;
+        h_n = h_n + kh;
+    }
+    var hd = h_n * (nrm * nrm);
+    var ho = h_n * vec3<f32>(nrm.x * nrm.y, nrm.x * nrm.z, nrm.y * nrm.z);
+    if (ccfg.cloth_mu > 0.0 && lam > 0.0) {
+        let ut = rel_disp - dn * nrm;
+        let un = length(ut);
+        if (un > 1.0e-12) {
+            let eps_h = max(ccfg.friction_eps_h, 1.0e-9);
+            let phi = select((2.0 - un / eps_h) / eps_h, 1.0 / un, un > eps_h);
+            let s = ccfg.cloth_mu * lam * phi;
+            gv = gv + s * ut;
+            hd = hd + s * (vec3<f32>(1.0) - nrm * nrm);
+            ho = ho - s * vec3<f32>(nrm.x * nrm.y, nrm.x * nrm.z, nrm.y * nrm.z);
+        }
     }
 
-    scatter_vt_grad(ed0.x, (1.0 - cs.s) * gv);
-    scatter_vt_grad(ed0.y, cs.s * gv);
-    scatter_vt_grad(ed1.x, -(1.0 - cs.t) * gv);
-    scatter_vt_grad(ed1.y, -cs.t * gv);
+    let w0 = 1.0 - cs.s;
+    let w1 = cs.s;
+    let w2 = -(1.0 - cs.t);
+    let w3 = -cs.t;
+    scatter_vt_contact(ed0.x, w0 * gv, (w0 * w0) * hd, (w0 * w0) * ho);
+    scatter_vt_contact(ed0.y, w1 * gv, (w1 * w1) * hd, (w1 * w1) * ho);
+    scatter_vt_contact(ed1.x, w2 * gv, (w2 * w2) * hd, (w2 * w2) * ho);
+    scatter_vt_contact(ed1.y, w3 * gv, (w3 * w3) * hd, (w3 * w3) * ho);
 }
 
 // ---------- VT Cloth Self-Contact Repulsion + Friction Gradient ----------
-
-fn scatter_vt_grad(v: u32, g: vec3<f32>) {
-    if (pos[v].w <= 0.0) { return; }
-    let gc = clamp(g, vec3<f32>(-VT_GRAD_CLAMP), vec3<f32>(VT_GRAD_CLAMP));
-    let qx = bitcast<u32>(i32(round(gc.x * VT_GRAD_SCALE)));
-    let qy = bitcast<u32>(i32(round(gc.y * VT_GRAD_SCALE)));
-    let qz = bitcast<u32>(i32(round(gc.z * VT_GRAD_SCALE)));
-    let base = hlay.off_vt_grad + v * 3u;
-    atomicAdd(&hash_buf[base], qx);
-    atomicAdd(&hash_buf[base + 1u], qy);
-    atomicAdd(&hash_buf[base + 2u], qz);
-}
 
 @compute @workgroup_size(64)
 fn eval_vt_contact_grad(
@@ -669,23 +766,66 @@ fn eval_vt_contact_grad(
         let fl = length(f);
         if (fl > 1.0e-12) { nrm = f / fl; }
     }
-    let pen = r - d;
-    let load = ccfg.cloth_k * pen * (0.20 + pen / max(r, 1.0e-6));
+    let law = normal_law(d, r, ccfg.cloth_k);
+    let lam = law.x;
+    let d2e = law.y;
     let p_prev = ct.bary.x * state_buf[tri.x].xyz
         + ct.bary.y * state_buf[tri.y].xyz
         + ct.bary.z * state_buf[tri.z].xyz;
     let rel_disp = (xv - state_buf[v].xyz) - (ct.p - p_prev);
-    let vn = dot(rel_disp, nrm) * ccfg.inv_h;
-    let damp_n = select(0.0, -0.02 * ccfg.cloth_k * vn * (pen / max(r, 1.0e-6)), vn < 0.0);
-    var gv = -(load + damp_n) * nrm;
-    if (ccfg.cloth_mu > 0.0) {
-        gv = gv + c_friction_grad(rel_disp, nrm, ccfg.cloth_mu * load, ccfg.friction_eps_h);
+    let dn = dot(nrm, rel_disp);
+    var gv = -lam * nrm;
+    var h_n = d2e;
+    if (dn < 0.0 && ccfg.cloth_damping > 0.0) {
+        let kh = ccfg.cloth_damping * ccfg.inv_h;
+        gv = gv + (kh * dn) * nrm;
+        h_n = h_n + kh;
+    }
+    var hd = h_n * (nrm * nrm);
+    var ho = h_n * vec3<f32>(nrm.x * nrm.y, nrm.x * nrm.z, nrm.y * nrm.z);
+    if (ccfg.cloth_mu > 0.0 && lam > 0.0) {
+        let ut = rel_disp - dn * nrm;
+        let un = length(ut);
+        if (un > 1.0e-12) {
+            let eps_h = max(ccfg.friction_eps_h, 1.0e-9);
+            let phi = select((2.0 - un / eps_h) / eps_h, 1.0 / un, un > eps_h);
+            let s = ccfg.cloth_mu * lam * phi;
+            gv = gv + s * ut;
+            hd = hd + s * (vec3<f32>(1.0) - nrm * nrm);
+            ho = ho - s * vec3<f32>(nrm.x * nrm.y, nrm.x * nrm.z, nrm.y * nrm.z);
+        }
     }
 
-    scatter_vt_grad(v, gv);
-    scatter_vt_grad(tri.x, -ct.bary.x * gv);
-    scatter_vt_grad(tri.y, -ct.bary.y * gv);
-    scatter_vt_grad(tri.z, -ct.bary.z * gv);
+    scatter_vt_contact(v, gv, hd, ho);
+    let ba = -ct.bary.x;
+    let bb = -ct.bary.y;
+    let bc = -ct.bary.z;
+    scatter_vt_contact(tri.x, ba * gv, (ba * ba) * hd, (ba * ba) * ho);
+    scatter_vt_contact(tri.y, bb * gv, (bb * bb) * hd, (bb * bb) * ho);
+    scatter_vt_contact(tri.z, bc * gv, (bc * bc) * hd, (bc * bc) * ho);
+}
+
+fn apply_vertex_vt_contact(i: u32) {
+    let n = ccfg.n_verts;
+    let gbase = hlay.off_vt_grad + i * 3u;
+    let gx = bitcast<f32>(atomicExchange(&hash_buf[gbase], 0u));
+    let gy = bitcast<f32>(atomicExchange(&hash_buf[gbase + 1u], 0u));
+    let gz = bitcast<f32>(atomicExchange(&hash_buf[gbase + 2u], 0u));
+    let hbase = hlay.off_vt_hess + i * 6u;
+    let hxx = bitcast<f32>(atomicExchange(&hash_buf[hbase], 0u));
+    let hyy = bitcast<f32>(atomicExchange(&hash_buf[hbase + 1u], 0u));
+    let hzz = bitcast<f32>(atomicExchange(&hash_buf[hbase + 2u], 0u));
+    let hxy = bitcast<f32>(atomicExchange(&hash_buf[hbase + 3u], 0u));
+    let hxz = bitcast<f32>(atomicExchange(&hash_buf[hbase + 4u], 0u));
+    let hyz = bitcast<f32>(atomicExchange(&hash_buf[hbase + 5u], 0u));
+    if (pos[i].w <= 0.0) { return; }
+    let g = vec3<f32>(gx, gy, gz);
+    if (dot(g, g) == 0.0 && hxx == 0.0 && hyy == 0.0 && hzz == 0.0) { return; }
+    vecs[i] = vec4<f32>(vecs[i].xyz + g, vecs[i].w);
+    let hd = state_buf[5u * n + i];
+    let ho = state_buf[6u * n + i];
+    state_buf[5u * n + i] = vec4<f32>(hd.xyz + vec3<f32>(hxx, hyy, hzz), hd.w + hxy);
+    state_buf[6u * n + i] = vec4<f32>(ho.x + hxz, ho.y + hyz, ho.z, ho.w);
 }
 
 @compute @workgroup_size(64)
@@ -695,15 +835,7 @@ fn apply_vt_contact_grad(
 ) {
     let i = lin_id(gid, nwg);
     if (i >= ccfg.n_verts) { return; }
-    let base = hlay.off_vt_grad + i * 3u;
-    let qx = bitcast<i32>(atomicExchange(&hash_buf[base], 0u));
-    let qy = bitcast<i32>(atomicExchange(&hash_buf[base + 1u], 0u));
-    let qz = bitcast<i32>(atomicExchange(&hash_buf[base + 2u], 0u));
-    if (pos[i].w <= 0.0 || (qx == 0 && qy == 0 && qz == 0)) { return; }
-    let g = vec3<f32>(f32(qx), f32(qy), f32(qz)) * VT_GRAD_INV_SCALE;
-    vecs[i] = vec4<f32>(vecs[i].xyz + g, vecs[i].w);
-    let hd = state_buf[5u * ccfg.n_verts + i];
-    state_buf[5u * ccfg.n_verts + i] = vec4<f32>(hd.xyz + vec3<f32>(ccfg.cloth_k), hd.w);
+    apply_vertex_vt_contact(i);
 }
 
 // ---------- Body Collider CSR Spatial Hash + Contact Gradient (per cloth vertex) ----------
@@ -754,14 +886,9 @@ fn update_col_slot(
     return out;
 }
 
-@compute @workgroup_size(64)
-fn eval_body_contact_grad(
-    @builtin(global_invocation_id) gid: vec3<u32>,
-    @builtin(num_workgroups) nwg: vec3<u32>,
-) {
-    let i = lin_id(gid, nwg);
+fn eval_vertex_body_contact(i: u32) {
     let n = ccfg.n_verts;
-    if (i >= n || ccfg.n_col_tris == 0u || pos[i].w <= 0.0) { return; }
+    if (ccfg.n_col_tris == 0u || pos[i].w <= 0.0) { return; }
     let x = pos[i].xyz;
     let xt = state_buf[i].xyz;
     let r = ccfg.body_radius;
@@ -830,8 +957,10 @@ fn eval_body_contact_grad(
         }
     }
 
-    // Exact CSG union across solids: pick minimum signed distance sd across active slots.
+    // Exact CSG union across solids: pick deepest penetration (sd - r_c) across active slots.
+    var best_pen_score = 1.0e30;
     var best_sd = 1.0e30;
+    var best_cid = 0u;
     var best_n = vec3<f32>(0.0, 1.0, 0.0);
     var best_p = vec3<f32>(0.0);
     var best_pt = vec3<f32>(0.0);
@@ -840,14 +969,19 @@ fn eval_body_contact_grad(
     for (var k = 0u; k < 3u; k++) {
         let sl = slots[k];
         if (sl.hit == 0u) { continue; }
+        let prm = col_data[hlay.off_col_params + sl.cid];
+        let r_c = prm.x;
         let d = sqrt(sl.best_d2);
         let plen = length(sl.best_face_sum);
         let pseudo_n = select(vec3<f32>(0.0, 1.0, 0.0), sl.best_face_sum / plen, plen > 1.0e-12);
         let inside = dot(sl.best_dv, pseudo_n) < 0.0;
-        if (!inside && d >= r) { continue; }
+        if (!inside && d >= r_c) { continue; }
         let sd = select(d, -d, inside);
-        if (!any_hit || sd < best_sd) {
+        let score = sd - r_c;
+        if (!any_hit || score < best_pen_score) {
+            best_pen_score = score;
             best_sd = sd;
+            best_cid = sl.cid;
             best_n = select(pseudo_n, select(sl.best_dv / d, -sl.best_dv / d, inside), d > 1.0e-7);
             best_p = sl.best_p;
             best_pt = sl.best_pt;
@@ -855,32 +989,182 @@ fn eval_body_contact_grad(
         }
     }
 
-    if (!any_hit || best_sd >= r) { return; }
-    let pen = min(r - best_sd, 0.03);
+    if (!any_hit) { return; }
+    let prm = col_data[hlay.off_col_params + best_cid];
+    let r_c = prm.x;
+    let k_c = prm.y;
+    let mu_c = prm.z;
+    let k_d = prm.w;
+    if (best_sd >= r_c || k_c <= 0.0) { return; }
+    let pen = min(r_c - best_sd, 0.05);
     if (pen > 0.0) {
-        // C^1 contact barrier + linear floor so thin body shells resist fast approach
-        let load = ccfg.body_k * pen * (0.5 + pen / max(r, 1.0e-6));
+        let lam = k_c * pen;
         let rel_disp = (x - xt) - (best_p - best_pt);
-        let vn = dot(rel_disp, best_n) * ccfg.inv_h;
-        // Normal contact damping opposing inward velocity (prevents contact bounce)
-        let damp_n = select(0.0, -0.02 * ccfg.body_k * vn * (pen / max(r, 1.0e-6)), vn < 0.0);
-        var g = -(load + damp_n) * best_n;
-        if (ccfg.body_mu > 0.0) {
-            g = g + c_friction_grad(rel_disp, best_n, ccfg.body_mu * load, ccfg.friction_eps_h);
+        let dn = dot(best_n, rel_disp);
+        var g = -lam * best_n;
+        var h_n = k_c;
+        if (dn < 0.0 && k_d > 0.0) {
+            let kh = k_d * ccfg.inv_h;
+            g = g + (kh * dn) * best_n;
+            h_n = h_n + kh;
+        }
+        var h_diag = h_n * (best_n * best_n);
+        var h_off = h_n * vec3<f32>(best_n.x * best_n.y, best_n.x * best_n.z, best_n.y * best_n.z);
+        if (mu_c > 0.0 && lam > 0.0) {
+            let ut = rel_disp - dn * best_n;
+            let un = length(ut);
+            if (un > 1.0e-12) {
+                let eps_h = max(ccfg.friction_eps_h, 1.0e-9);
+                let phi = select((2.0 - un / eps_h) / eps_h, 1.0 / un, un > eps_h);
+                let s = mu_c * lam * phi;
+                g = g + s * ut;
+                h_diag = h_diag + s * (vec3<f32>(1.0) - best_n * best_n);
+                h_off = h_off - s * vec3<f32>(best_n.x * best_n.y, best_n.x * best_n.z, best_n.y * best_n.z);
+            }
         }
         vecs[i] = vec4<f32>(vecs[i].xyz + g, vecs[i].w);
-        let h_c = ccfg.body_k * (0.5 + 2.0 * pen / max(r, 1.0e-6));
         let hd = state_buf[5u * n + i];
         let ho = state_buf[6u * n + i];
-        state_buf[5u * n + i] = vec4<f32>(hd.xyz + h_c * (best_n * best_n), hd.w + h_c * best_n.x * best_n.y);
-        state_buf[6u * n + i] = vec4<f32>(ho.x + h_c * best_n.x * best_n.z, ho.y + h_c * best_n.y * best_n.z, ho.z, ho.w);
+        state_buf[5u * n + i] = vec4<f32>(hd.xyz + h_diag, hd.w + h_off.x);
+        state_buf[6u * n + i] = vec4<f32>(ho.x + h_off.y, ho.y + h_off.z, ho.z, ho.w);
     }
+}
+
+@compute @workgroup_size(64)
+fn detect_body_cands(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let i = lin_id(gid, nwg);
+    let n = ccfg.n_verts;
+    if (i >= n || ccfg.off_col_cands == 0u) { return; }
+    let base = ccfg.off_col_cands + i * 13u;
+    if (ccfg.n_col_tris == 0u || pos[i].w <= 0.0) {
+        atomicStore(&hash_buf[base], 0u);
+        return;
+    }
+    let xr = state_buf[n + i].xyz;
+    let cand_r = ccfg.body_radius + 0.016;
+    let cand_r2 = cand_r * cand_r;
+    let use_hash = hlay.col_hash_mask != 0u;
+    var count = ccfg.n_col_tris;
+    var bucket_base = 0u;
+    if (use_hash) {
+        let inv_c = bitcast<f32>(hlay.col_inv_cell_bits);
+        let cell = vec3<i32>(floor(xr * inv_c));
+        let h = hash_col_cell(cell.x, cell.y, cell.z);
+        let start = atomicLoad(&hash_buf[hlay.off_col_hash + h]);
+        let end = atomicLoad(&hash_buf[hlay.off_col_hash + h + 1u]);
+        count = end - start;
+        bucket_base = hlay.off_col_buckets + start;
+    }
+
+    var best_d2 = array<f32, 12>(
+        1.0e30, 1.0e30, 1.0e30, 1.0e30, 1.0e30, 1.0e30,
+        1.0e30, 1.0e30, 1.0e30, 1.0e30, 1.0e30, 1.0e30,
+    );
+    var best_ti = array<u32, 12>(0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+    var found = 0u;
+
+    for (var s = 0u; s < count; s++) {
+        let ti = select(s, atomicLoad(&hash_buf[bucket_base + s]), use_hash);
+        let tri = col_data[hlay.off_col_tris + ti];
+        let a = col_data[bitcast<u32>(tri.x)].xyz;
+        let b = col_data[bitcast<u32>(tri.y)].xyz;
+        let c = col_data[bitcast<u32>(tri.z)].xyz;
+        let lo = min(a, min(b, c)) - vec3<f32>(cand_r);
+        let hi = max(a, max(b, c)) + vec3<f32>(cand_r);
+        if (any(xr < lo) || any(xr > hi)) { continue; }
+        let ct = closest_on_tri(xr, a, b, c);
+        let dv = xr - ct.p;
+        let d2 = dot(dv, dv);
+        if (d2 >= cand_r2) { continue; }
+        if (found < MAX_COL_CANDS || d2 < best_d2[MAX_COL_CANDS - 1u]) {
+            var k = min(found, MAX_COL_CANDS - 1u);
+            while (k > 0u && d2 < best_d2[k - 1u]) {
+                best_d2[k] = best_d2[k - 1u];
+                best_ti[k] = best_ti[k - 1u];
+                k -= 1u;
+            }
+            best_d2[k] = d2;
+            best_ti[k] = ti;
+            if (found < MAX_COL_CANDS) { found += 1u; }
+        }
+    }
+
+    atomicStore(&hash_buf[base], found);
+    for (var k = 0u; k < found; k++) {
+        atomicStore(&hash_buf[base + 1u + k], best_ti[k]);
+    }
+}
+
+@compute @workgroup_size(64)
+fn eval_body_contact_grad(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let i = lin_id(gid, nwg);
+    if (i >= ccfg.n_verts) { return; }
+    eval_vertex_body_contact(i);
 }
 
 // ---------- Divide and Truncate (DAT) Separating-Plane Projection ----------
 
 fn push_dat_t(v: u32, t: f32) {
     atomicMin(&hash_buf[hlay.off_dat + v], bitcast<u32>(clamp(t, 0.0, 1.0)));
+}
+
+fn sep_epsilon(smax: f32) -> f32 {
+    return max(1.0e-6, 4.0 * 1.1920929e-7 * max(smax, 1.0));
+}
+
+fn max_abs3(v: vec3<f32>) -> f32 {
+    return max(abs(v.x), max(abs(v.y), abs(v.z)));
+}
+
+struct DivPlane {
+    n: vec3<f32>,
+    p: vec3<f32>,
+    ok: bool,
+}
+
+fn division_plane(c: vec3<f32>, n: vec3<f32>, d: f32, dv: f32, dt: f32, eps: f32) -> DivPlane {
+    if (d <= eps) {
+        return DivPlane(n, c, false);
+    }
+    var lam = 0.5;
+    if (d >= 2.0 * eps) {
+        let s = dv + dt;
+        if (s > 0.0) {
+            lam = dt / s;
+        }
+        let keep = max(0.05 * d, eps) / d;
+        lam = clamp(lam, keep, 1.0 - keep);
+    }
+    return DivPlane(n, c + (lam * d) * n, true);
+}
+
+fn truncation_scalar(s0: f32, s1: f32, gamma: f32) -> f32 {
+    if (s0 >= 0.0) {
+        if (s1 >= 0.0) {
+            return 1.0;
+        }
+        return min(1.0, gamma * s0 / (s0 - s1));
+    }
+    if (s1 >= s0) {
+        return 1.0;
+    }
+    return 0.0;
+}
+
+fn side_scalar(pl: DivPlane, sigma: f32, xref: vec3<f32>, dx: vec3<f32>, gamma: f32) -> f32 {
+    let s0 = sigma * dot(pl.n, xref - pl.p);
+    let s1 = s0 + sigma * dot(pl.n, dx);
+    return truncation_scalar(s0, s1, gamma);
+}
+
+fn side_distance(pl: DivPlane, sigma: f32, x: vec3<f32>) -> f32 {
+    return sigma * dot(pl.n, x - pl.p);
 }
 
 @compute @workgroup_size(64)
@@ -903,7 +1187,7 @@ fn dat_vt_pass(
     let ct = closest_on_tri(xv, xa, xb, xc);
     let dv = xv - ct.p;
     let d = length(dv);
-    let eps = 1.0e-6;
+    let eps = sep_epsilon(max(max_abs3(xv), max(max_abs3(xa), max(max_abs3(xb), max_abs3(xc)))));
     if (d <= eps) { return; }
     let nrm = dv / d;
 
@@ -914,23 +1198,20 @@ fn dat_vt_pass(
 
     let move_v = max(0.0, -dot(nrm, dxv));
     let move_t = max(0.0, max(dot(nrm, dxa), max(dot(nrm, dxb), dot(nrm, dxc))));
-    let denom = move_v + move_t;
-    if (denom <= 1.0e-12) { return; }
-
-    let ratio = clamp(move_v / denom, 0.05, 0.95);
-    let clearance = max(d - 0.6 * ccfg.cloth_radius, 0.0);
-    let allow_v = ccfg.dat_gamma * clearance * ratio;
-    let allow_t = ccfg.dat_gamma * clearance * (1.0 - ratio);
-
-    if (move_v > allow_v) {
-        push_dat_t(v, allow_v / move_v);
+    let pl = division_plane(ct.p, nrm, d, move_v, move_t, eps);
+    if (!pl.ok
+        || side_distance(pl, 1.0, xv) < -eps
+        || side_distance(pl, -1.0, xa) < -eps
+        || side_distance(pl, -1.0, xb) < -eps
+        || side_distance(pl, -1.0, xc) < -eps) {
+        return;
     }
-    let ma = dot(nrm, dxa);
-    if (ma > allow_t) { push_dat_t(tri.x, allow_t / ma); }
-    let mb = dot(nrm, dxb);
-    if (mb > allow_t) { push_dat_t(tri.y, allow_t / mb); }
-    let mc = dot(nrm, dxc);
-    if (mc > allow_t) { push_dat_t(tri.z, allow_t / mc); }
+
+    let g = ccfg.dat_gamma;
+    push_dat_t(v, side_scalar(pl, 1.0, xv, dxv, g));
+    push_dat_t(tri.x, side_scalar(pl, -1.0, xa, dxa, g));
+    push_dat_t(tri.y, side_scalar(pl, -1.0, xb, dxb, g));
+    push_dat_t(tri.z, side_scalar(pl, -1.0, xc, dxc, g));
 }
 
 @compute @workgroup_size(64)
@@ -955,7 +1236,8 @@ fn dat_ee_pass(
     let cs = closest_seg_seg(p0, q0, p1, q1);
     let dv = cs.c1 - cs.c2;
     let d = length(dv);
-    if (d <= 1.0e-6) { return; }
+    let eps = sep_epsilon(max(max(max_abs3(p0), max_abs3(q0)), max(max_abs3(p1), max_abs3(q1))));
+    if (d <= eps) { return; }
     let nrm = dv / d;
 
     let dx_p0 = state_buf[4u * n + ed0.x].xyz;
@@ -965,22 +1247,20 @@ fn dat_ee_pass(
 
     let move_0 = max(0.0, max(-dot(nrm, dx_p0), -dot(nrm, dx_q0)));
     let move_1 = max(0.0, max(dot(nrm, dx_p1), dot(nrm, dx_q1)));
-    let denom = move_0 + move_1;
-    if (denom <= 1.0e-12) { return; }
+    let pl = division_plane(cs.c2, nrm, d, move_0, move_1, eps);
+    if (!pl.ok
+        || side_distance(pl, 1.0, p0) < -eps
+        || side_distance(pl, 1.0, q0) < -eps
+        || side_distance(pl, -1.0, p1) < -eps
+        || side_distance(pl, -1.0, q1) < -eps) {
+        return;
+    }
 
-    let ratio = clamp(move_0 / denom, 0.05, 0.95);
-    let clearance = max(d - 0.6 * ccfg.cloth_radius, 0.0);
-    let allow_0 = ccfg.dat_gamma * clearance * ratio;
-    let allow_1 = ccfg.dat_gamma * clearance * (1.0 - ratio);
-
-    let mp0 = -dot(nrm, dx_p0);
-    if (mp0 > allow_0) { push_dat_t(ed0.x, allow_0 / mp0); }
-    let mq0 = -dot(nrm, dx_q0);
-    if (mq0 > allow_0) { push_dat_t(ed0.y, allow_0 / mq0); }
-    let mp1 = dot(nrm, dx_p1);
-    if (mp1 > allow_1) { push_dat_t(ed1.x, allow_1 / mp1); }
-    let mq1 = dot(nrm, dx_q1);
-    if (mq1 > allow_1) { push_dat_t(ed1.y, allow_1 / mq1); }
+    let g = ccfg.dat_gamma;
+    push_dat_t(ed0.x, side_scalar(pl, 1.0, p0, dx_p0, g));
+    push_dat_t(ed0.y, side_scalar(pl, 1.0, q0, dx_q0, g));
+    push_dat_t(ed1.x, side_scalar(pl, -1.0, p1, dx_p1, g));
+    push_dat_t(ed1.y, side_scalar(pl, -1.0, q1, dx_q1, g));
 }
 
 struct DatColAcc {
@@ -1039,18 +1319,19 @@ fn test_dat_col_tri(
 }
 
 // Project out only the excessive inward normal component per collider solid while preserving
-// tangential sliding along curved collider surfaces.
+// tangential sliding along curved collider surfaces; skip uncertified interior points.
 fn dat_project_col_slot(sl: ColSlot, dx_in: vec3<f32>) -> vec3<f32> {
     if (sl.hit == 0u) { return dx_in; }
     let plen = length(sl.best_face_sum);
     if (plen <= 1.0e-12) { return dx_in; }
     let pseudo_n = sl.best_face_sum / plen;
     let d = sqrt(sl.best_d2);
-    let inside = dot(sl.best_dv, pseudo_n) < 0.0;
-    let nrm = select(pseudo_n, select(sl.best_dv / d, -sl.best_dv / d, inside), d > 1.0e-7);
+    if (d <= 1.0e-6 || dot(sl.best_dv, pseudo_n) <= 0.0) { return dx_in; }
+    let nrm = sl.best_dv / d;
     let approach = -dot(nrm, dx_in);
     if (approach <= 0.0) { return dx_in; }
-    let clearance = select(max(d - 0.5 * ccfg.body_radius, 0.0), 0.0, inside);
+    let r_c = col_data[hlay.off_col_params + sl.cid].x;
+    let clearance = max(d - 0.5 * r_c, 0.0);
     let allow = ccfg.dat_gamma * clearance;
     if (approach > allow) {
         return dx_in + (approach - allow) * nrm;
@@ -1075,7 +1356,14 @@ fn dat_col_pass(
 
     var acc = empty_dat_acc();
 
-    if (hlay.col_hash_mask == 0u) {
+    if (ccfg.off_col_cands != 0u && rq <= ccfg.body_radius + 0.015) {
+        let cand_base = ccfg.off_col_cands + i * 13u;
+        let cnt = min(atomicLoad(&hash_buf[cand_base]), MAX_COL_CANDS);
+        for (var s = 0u; s < cnt; s++) {
+            let ti = atomicLoad(&hash_buf[cand_base + 1u + s]);
+            acc = test_dat_col_tri(ti, xr, rq, acc);
+        }
+    } else if (hlay.col_hash_mask == 0u) {
         for (var ti = 0u; ti < ccfg.n_col_tris; ti++) {
             acc = test_dat_col_tri(ti, xr, rq, acc);
         }
