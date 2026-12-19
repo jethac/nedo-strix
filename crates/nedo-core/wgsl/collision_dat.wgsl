@@ -32,6 +32,10 @@ struct ContactParams {
     off_col_cands: u32,
     off_vert_vt: u32,
     off_vert_ee: u32,
+    layer_clearance: f32,
+    al_gamma: f32,
+    al_fmax: f32,
+    polarity_k: f32,
 }
 
 // Binding layout (8 storage buffers <= WebGPU baseline):
@@ -80,6 +84,14 @@ struct HashLayout {
     off_vt_hess: u32,
     off_col_params: u32,
     off_color_verts: u32,
+    off_al_seams: u32,
+    off_cord_segs: u32,
+    off_cords: u32,
+    off_cord_lens: u32,
+    off_rods: u32,
+    off_vert_layers: u32,
+    n_cords: u32,
+    n_rods: u32,
 }
 
 const VT_GRAD_SCALE: f32 = 65536.0;
@@ -99,6 +111,7 @@ const MAX_COL_CANDS: u32 = 12u;
 @group(0) @binding(7) var<storage, read_write> hash_buf: array<atomic<u32>>;
 @group(0) @binding(8) var<storage, read> cons_buf: array<vec4<f32>>;
 @group(0) @binding(9) var<storage, read> topo: array<u32>;
+@group(1) @binding(0) var<uniform> detect_slice: vec4<u32>; // (offset, count, 0, 0)
 
 fn lin_id(gid: vec3<u32>, nwg: vec3<u32>) -> u32 {
     return gid.x + gid.y * nwg.x * 64u;
@@ -239,6 +252,171 @@ fn ramp_factor(time_s: f32, start: f32, dur: f32) -> f32 {
     return select(1.0, 0.0, time_s < start);
 }
 
+fn psi_unilateral(xi: f32) -> vec2<f32> {
+    let eps = 2.5e-4;
+    if (xi <= 0.0) { return vec2<f32>(0.0, 0.0); }
+    if (xi < eps) { return vec2<f32>((xi * xi) / (2.0 * eps), xi / eps); }
+    return vec2<f32>(xi - 0.5 * eps, 1.0);
+}
+
+fn layer_of_vert(v: u32) -> i32 {
+    if (hlay.off_vert_layers == 0xffffffffu) { return 0; }
+    return bitcast<i32>(topo[hlay.off_vert_layers + v]);
+}
+
+fn layer_diff_offset(la: i32, lb: i32) -> f32 {
+    let d = abs(la - lb);
+    if (d <= 0) { return 0.0; }
+    return f32(min(d, 16)) * ccfg.layer_clearance;
+}
+
+@compute @workgroup_size(64)
+fn prep_al_normals(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let si = lin_id(gid, nwg);
+    if (si >= ccfg.n_seams) { return; }
+    let base = hlay.off_seams + si * 5u;
+    let s0 = cons_buf[base];
+    let s1 = cons_buf[base + 1u];
+    let s4 = cons_buf[base + 4u];
+    if (s4.y == 0.0 && bitcast<u32>(s4.w) == 0u) { return; }
+    let b0 = bitcast<u32>(s0.w);
+    let b1 = bitcast<u32>(s1.x);
+    let b2 = bitcast<u32>(s1.y);
+    let x0 = pos[b0].xyz;
+    let x1 = pos[b1].xyz;
+    let x2 = pos[b2].xyz;
+    let f = cross(x1 - x0, x2 - x0);
+    let fl = length(f);
+    let nrm = select(vec3<f32>(0.0, 1.0, 0.0), f / fl, fl > 1.0e-12);
+    let al_base = hlay.off_al_seams + si * 8u;
+    atomicStore(&hash_buf[al_base + 4u], bitcast<u32>(nrm.x));
+    atomicStore(&hash_buf[al_base + 5u], bitcast<u32>(nrm.y));
+    atomicStore(&hash_buf[al_base + 6u], bitcast<u32>(nrm.z));
+}
+
+@compute @workgroup_size(64)
+fn update_al_seams(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let si = lin_id(gid, nwg);
+    if (si >= ccfg.n_seams) { return; }
+    let base = hlay.off_seams + si * 5u;
+    let s0 = cons_buf[base];
+    let s1 = cons_buf[base + 1u];
+    let s2 = cons_buf[base + 2u];
+    let s3 = cons_buf[base + 3u];
+    let s4 = cons_buf[base + 4u];
+    if (bitcast<u32>(s4.w) == 0u) { return; }
+    let rf = ramp_factor(ccfg.time_s, s3.w, s4.x);
+    if (rf < 1.0 - 1.0e-6 || s1.w <= 0.0) { return; }
+
+    let a0 = bitcast<u32>(s0.x);
+    let a1 = bitcast<u32>(s0.y);
+    let a2 = bitcast<u32>(s0.z);
+    let b0 = bitcast<u32>(s0.w);
+    let b1 = bitcast<u32>(s1.x);
+    let b2 = bitcast<u32>(s1.y);
+    let wa = s2.xyz;
+    let wb = s3.xyz;
+    let pa = wa.x * pos[a0].xyz + wa.y * pos[a1].xyz + wa.z * pos[a2].xyz;
+    let pb = wb.x * pos[b0].xyz + wb.y * pos[b1].xyz + wb.z * pos[b2].xyz;
+    let al_base = hlay.off_al_seams + si * 8u;
+    let n_lag = vec3<f32>(
+        bitcast<f32>(atomicLoad(&hash_buf[al_base + 4u])),
+        bitcast<f32>(atomicLoad(&hash_buf[al_base + 5u])),
+        bitcast<f32>(atomicLoad(&hash_buf[al_base + 6u])),
+    );
+    let r = pa - (pb + s4.y * n_lag);
+    let rest_len = s1.z;
+    let stiff = s1.w;
+    let resp = bitcast<u32>(s4.z);
+    var lam = vec3<f32>(
+        bitcast<f32>(atomicLoad(&hash_buf[al_base])),
+        bitcast<f32>(atomicLoad(&hash_buf[al_base + 1u])),
+        bitcast<f32>(atomicLoad(&hash_buf[al_base + 2u])),
+    );
+    if (rest_len <= 1.0e-9 && resp == 0u) {
+        lam = lam + (ccfg.al_gamma * stiff) * r;
+    } else {
+        let len = length(r);
+        if (len > 1.0e-8) {
+            let dir = r / len;
+            let xi = len - rest_len;
+            if (resp == 0u) {
+                lam = lam + (ccfg.al_gamma * stiff * xi) * dir;
+            } else if (resp == 1u) {
+                if (xi > 0.0) {
+                    let psi = psi_unilateral(xi);
+                    let cand = lam + (ccfg.al_gamma * stiff * psi.x) * dir;
+                    lam = max(dot(cand, dir), 0.0) * dir;
+                } else {
+                    lam = vec3<f32>(0.0);
+                }
+            } else {
+                if (xi < 0.0) {
+                    let psi = psi_unilateral(-xi);
+                    let cand = lam - (ccfg.al_gamma * stiff * psi.x) * dir;
+                    lam = min(dot(cand, dir), 0.0) * dir;
+                } else {
+                    lam = vec3<f32>(0.0);
+                }
+            }
+        }
+    }
+    let ln = length(lam);
+    if (ln > ccfg.al_fmax && ln > 1.0e-8) {
+        lam = lam * (ccfg.al_fmax / ln);
+    }
+    atomicStore(&hash_buf[al_base], bitcast<u32>(lam.x));
+    atomicStore(&hash_buf[al_base + 1u], bitcast<u32>(lam.y));
+    atomicStore(&hash_buf[al_base + 2u], bitcast<u32>(lam.z));
+}
+
+var<workgroup> cord_sdata: array<f32, 64>;
+
+@compute @workgroup_size(64)
+fn reduce_cord_lengths(
+    @builtin(workgroup_id) wgid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let cord_idx = wgid.x;
+    if (cord_idx >= hlay.n_cords) { return; }
+    let cbase = hlay.off_cords + cord_idx * 2u;
+    let cm0 = cons_buf[cbase];
+    let seg_start = bitcast<u32>(cm0.x);
+    let seg_count = bitcast<u32>(cm0.y);
+    var sum = 0.0;
+    for (var s = lid.x; s < seg_count; s = s + 64u) {
+        let sbase = hlay.off_cord_segs + (seg_start + s) * 4u;
+        let s0 = cons_buf[sbase];
+        let s1 = cons_buf[sbase + 1u];
+        let s2 = cons_buf[sbase + 2u];
+        let s3 = cons_buf[sbase + 3u];
+        let pa = s2.x * pos[bitcast<u32>(s0.x)].xyz
+               + s2.y * pos[bitcast<u32>(s0.y)].xyz
+               + s2.z * pos[bitcast<u32>(s0.z)].xyz;
+        let pb = s3.x * pos[bitcast<u32>(s0.w)].xyz
+               + s3.y * pos[bitcast<u32>(s1.x)].xyz
+               + s3.z * pos[bitcast<u32>(s1.y)].xyz;
+        sum = sum + length(pb - pa);
+    }
+    cord_sdata[lid.x] = sum;
+    workgroupBarrier();
+    for (var stride = 32u; stride > 0u; stride = stride >> 1u) {
+        if (lid.x < stride) {
+            cord_sdata[lid.x] = cord_sdata[lid.x] + cord_sdata[lid.x + stride];
+        }
+        workgroupBarrier();
+    }
+    if (lid.x == 0u) {
+        atomicStore(&hash_buf[hlay.off_cord_lens + cord_idx], bitcast<u32>(cord_sdata[0]));
+    }
+}
+
 fn eval_vertex_constraints(i: u32) {
     let n = ccfg.n_verts;
     if (pos[i].w <= 0.0) { return; }
@@ -252,27 +430,28 @@ fn eval_vertex_constraints(i: u32) {
     var h_off = vec3<f32>(0.0);
     for (var k = c0; k < c1; k++) {
         let item = topo[hlay.off_vc_items + k];
-        let kind = item >> 30u;
-        let slot = (item >> 27u) & 7u;
-        let idx = item & 0x07ffffffu;
+        let kind = item >> 29u;
+        let slot = (item >> 26u) & 7u;
+        let idx = item & 0x03ffffffu;
 
         if (kind == 0u) {
-            // Spring: 2 vec4s at idx * 2
-            // s0 = (a_bits, b_bits, rest_len, stiffness), s1 = (damping, 0, 0, 0)
             let base = idx * 2u;
             let s0 = cons_buf[base];
             let s1 = cons_buf[base + 1u];
             let ia = bitcast<u32>(s0.x);
             let ib = bitcast<u32>(s0.y);
+            let rest_len = s0.z;
+            let rf = ramp_factor(ccfg.time_s, s1.z, s1.w);
+            let stiff = s0.w * rf;
+            let damp = s1.x * rf;
+            if (stiff <= 0.0 && damp <= 0.0) { continue; }
+            let resp = bitcast<u32>(s1.y);
             let pa = pos[ia].xyz;
             let pb = pos[ib].xyz;
             let d = pa - pb;
-            let rest_len = s0.z;
-            let stiff = s0.w;
-            let damp = s1.x;
-            let k_tot = stiff + damp * ccfg.inv_h;
             var g_a = vec3<f32>(0.0);
-            if (rest_len <= 1.0e-9) {
+            if (rest_len <= 1.0e-9 && resp == 0u) {
+                let k_tot = stiff + damp * ccfg.inv_h;
                 let vrel = ((pa - state_buf[ia].xyz) - (pb - state_buf[ib].xyz)) * ccfg.inv_h;
                 g_a = stiff * d + damp * vrel;
                 h_diag = h_diag + vec3<f32>(k_tot);
@@ -280,11 +459,32 @@ fn eval_vertex_constraints(i: u32) {
                 let len = max(length(d), 1.0e-8);
                 let dir = d / len;
                 let lt = max(length(state_buf[ia].xyz - state_buf[ib].xyz), 1.0e-8);
-                g_a = (stiff * (len - rest_len) + damp * (len - lt) * ccfg.inv_h) * dir;
-                let k_trans = stiff * max(1.0 - rest_len / len, 0.0);
-                let k_ax = k_tot - k_trans;
-                h_diag = h_diag + vec3<f32>(k_trans) + k_ax * (dir * dir);
-                h_off = h_off + k_ax * vec3<f32>(dir.x * dir.y, dir.x * dir.z, dir.y * dir.z);
+                let xi = len - rest_len;
+                if (resp == 0u) {
+                    let k_tot = stiff + damp * ccfg.inv_h;
+                    g_a = (stiff * xi + damp * (len - lt) * ccfg.inv_h) * dir;
+                    let k_trans = stiff * max(1.0 - rest_len / len, 0.0);
+                    let k_ax = k_tot - k_trans;
+                    h_diag = h_diag + vec3<f32>(k_trans) + k_ax * (dir * dir);
+                    h_off = h_off + k_ax * vec3<f32>(dir.x * dir.y, dir.x * dir.z, dir.y * dir.z);
+                } else if (resp == 1u) {
+                    let psi = psi_unilateral(xi);
+                    if (psi.x <= 0.0 && psi.y <= 0.0) { continue; }
+                    let d_act = select(0.0, 1.0, xi > 0.0);
+                    g_a = (stiff * psi.x + d_act * damp * max(len - lt, 0.0) * ccfg.inv_h) * dir;
+                    let k_ax = stiff * psi.y + d_act * damp * ccfg.inv_h;
+                    let k_trans = stiff * psi.x / len;
+                    h_diag = h_diag + k_trans * (vec3<f32>(1.0) - dir * dir) + k_ax * (dir * dir);
+                    h_off = h_off + (k_ax - k_trans) * vec3<f32>(dir.x * dir.y, dir.x * dir.z, dir.y * dir.z);
+                } else {
+                    let psi = psi_unilateral(-xi);
+                    if (psi.x <= 0.0 && psi.y <= 0.0) { continue; }
+                    let d_act = select(0.0, 1.0, xi < 0.0);
+                    g_a = (-stiff * psi.x + d_act * damp * min(len - lt, 0.0) * ccfg.inv_h) * dir;
+                    let k_ax = stiff * psi.y + d_act * damp * ccfg.inv_h;
+                    h_diag = h_diag + k_ax * (dir * dir);
+                    h_off = h_off + k_ax * vec3<f32>(dir.x * dir.y, dir.x * dir.z, dir.y * dir.z);
+                }
             }
             if (slot == 0u) {
                 g_acc = g_acc + g_a;
@@ -292,12 +492,6 @@ fn eval_vertex_constraints(i: u32) {
                 g_acc = g_acc - g_a;
             }
         } else if (kind == 1u) {
-            // Barycentric seam: 5 vec4s at hlay.off_seams + idx * 5
-            // s0 = (a0, a1, a2, b0) [u32 bits]
-            // s1 = (b1, b2, rest_len, stiffness)
-            // s2 = (wa0, wa1, wa2, damping)
-            // s3 = (wb0, wb1, wb2, ramp_start)
-            // s4 = (ramp_duration, 0, 0, 0)
             let base = hlay.off_seams + idx * 5u;
             let s0 = cons_buf[base];
             let s1 = cons_buf[base + 1u];
@@ -317,14 +511,6 @@ fn eval_vertex_constraints(i: u32) {
             let b2 = bitcast<u32>(s1.y);
             let wa = s2.xyz;
             let wb = s3.xyz;
-
-            let pa = wa.x * pos[a0].xyz + wa.y * pos[a1].xyz + wa.z * pos[a2].xyz;
-            let pb = wb.x * pos[b0].xyz + wb.y * pos[b1].xyz + wb.z * pos[b2].xyz;
-            let pta = wa.x * state_buf[a0].xyz + wa.y * state_buf[a1].xyz + wa.z * state_buf[a2].xyz;
-            let ptb = wb.x * state_buf[b0].xyz + wb.y * state_buf[b1].xyz + wb.z * state_buf[b2].xyz;
-            let d = pa - pb;
-            let rest_len = s1.z;
-            var g_pa = vec3<f32>(0.0);
             var w = 0.0;
             if (slot == 0u) { w = wa.x; }
             else if (slot == 1u) { w = wa.y; }
@@ -332,25 +518,80 @@ fn eval_vertex_constraints(i: u32) {
             else if (slot == 3u) { w = -wb.x; }
             else if (slot == 4u) { w = -wb.y; }
             else { w = -wb.z; }
+            if (abs(w) <= 1.0e-7) { continue; }
+
+            let pa = wa.x * pos[a0].xyz + wa.y * pos[a1].xyz + wa.z * pos[a2].xyz;
+            let pb = wb.x * pos[b0].xyz + wb.y * pos[b1].xyz + wb.z * pos[b2].xyz;
+            let pta = wa.x * state_buf[a0].xyz + wa.y * state_buf[a1].xyz + wa.z * state_buf[a2].xyz;
+            let ptb = wb.x * state_buf[b0].xyz + wb.y * state_buf[b1].xyz + wb.z * state_buf[b2].xyz;
+            let norm_off = s4.y;
+            let resp = bitcast<u32>(s4.z);
+            let al_on = bitcast<u32>(s4.w) != 0u;
+            var n_lag = vec3<f32>(0.0);
+            var lam_al = vec3<f32>(0.0);
+            if (norm_off != 0.0 || al_on) {
+                let al_base = hlay.off_al_seams + idx * 8u;
+                lam_al = vec3<f32>(
+                    bitcast<f32>(atomicLoad(&hash_buf[al_base])),
+                    bitcast<f32>(atomicLoad(&hash_buf[al_base + 1u])),
+                    bitcast<f32>(atomicLoad(&hash_buf[al_base + 2u])),
+                );
+                n_lag = vec3<f32>(
+                    bitcast<f32>(atomicLoad(&hash_buf[al_base + 4u])),
+                    bitcast<f32>(atomicLoad(&hash_buf[al_base + 5u])),
+                    bitcast<f32>(atomicLoad(&hash_buf[al_base + 6u])),
+                );
+            }
+            let d = pa - (pb + norm_off * n_lag);
+            let dt_prev = pta - (ptb + norm_off * n_lag);
+            let rest_len = s1.z;
             let ww = w * w;
-            let k_tot = stiff + damp * ccfg.inv_h;
-            if (rest_len <= 1.0e-9) {
-                let vrel = ((pa - pta) - (pb - ptb)) * ccfg.inv_h;
-                g_pa = stiff * d + damp * vrel;
+            var g_pa = vec3<f32>(0.0);
+            if (rest_len <= 1.0e-9 && resp == 0u) {
+                let k_tot = stiff + damp * ccfg.inv_h;
+                let vrel = (d - dt_prev) * ccfg.inv_h;
+                g_pa = stiff * d + damp * vrel + select(vec3<f32>(0.0), lam_al, al_on && rf >= 1.0 - 1.0e-6);
                 h_diag = h_diag + vec3<f32>(ww * k_tot);
             } else {
                 let len = max(length(d), 1.0e-8);
                 let dir = d / len;
-                let lt = max(length(pta - ptb), 1.0e-8);
-                g_pa = (stiff * (len - rest_len) + damp * (len - lt) * ccfg.inv_h) * dir;
-                let k_trans = stiff * max(1.0 - rest_len / len, 0.0);
-                let k_ax = k_tot - k_trans;
-                h_diag = h_diag + ww * (vec3<f32>(k_trans) + k_ax * (dir * dir));
-                h_off = h_off + (ww * k_ax) * vec3<f32>(dir.x * dir.y, dir.x * dir.z, dir.y * dir.z);
+                let lt = max(length(dt_prev), 1.0e-8);
+                let xi = len - rest_len;
+                if (resp == 0u) {
+                    let k_tot = stiff + damp * ccfg.inv_h;
+                    g_pa = (stiff * xi + damp * (len - lt) * ccfg.inv_h) * dir;
+                    if (al_on && rf >= 1.0 - 1.0e-6) {
+                        let ld = dot(lam_al, dir);
+                        g_pa = g_pa + ld * dir + (xi / len) * (lam_al - ld * dir);
+                    }
+                    let k_trans = stiff * max(1.0 - rest_len / len, 0.0);
+                    let k_ax = k_tot - k_trans;
+                    h_diag = h_diag + ww * (vec3<f32>(k_trans) + k_ax * (dir * dir));
+                    h_off = h_off + (ww * k_ax) * vec3<f32>(dir.x * dir.y, dir.x * dir.z, dir.y * dir.z);
+                } else if (resp == 1u) {
+                    let psi = psi_unilateral(xi);
+                    if (psi.x <= 0.0 && psi.y <= 0.0) { continue; }
+                    let d_act = select(0.0, 1.0, xi > 0.0);
+                    g_pa = (stiff * psi.x + d_act * damp * max(len - lt, 0.0) * ccfg.inv_h) * dir;
+                    if (al_on && rf >= 1.0 - 1.0e-6) {
+                        g_pa = g_pa + max(dot(lam_al, dir), 0.0) * psi.y * dir;
+                    }
+                    let k_ax = stiff * psi.y + d_act * damp * ccfg.inv_h;
+                    let k_trans = stiff * psi.x / len;
+                    h_diag = h_diag + ww * (k_trans * (vec3<f32>(1.0) - dir * dir) + k_ax * (dir * dir));
+                    h_off = h_off + (ww * (k_ax - k_trans)) * vec3<f32>(dir.x * dir.y, dir.x * dir.z, dir.y * dir.z);
+                } else {
+                    let psi = psi_unilateral(-xi);
+                    if (psi.x <= 0.0 && psi.y <= 0.0) { continue; }
+                    let d_act = select(0.0, 1.0, xi < 0.0);
+                    g_pa = (-stiff * psi.x + d_act * damp * min(len - lt, 0.0) * ccfg.inv_h) * dir;
+                    let k_ax = stiff * psi.y + d_act * damp * ccfg.inv_h;
+                    h_diag = h_diag + (ww * k_ax) * (dir * dir);
+                    h_off = h_off + (ww * k_ax) * vec3<f32>(dir.x * dir.y, dir.x * dir.z, dir.y * dir.z);
+                }
             }
             g_acc = g_acc + w * g_pa;
-        } else {
-            // Compliant attachment: 2 vec4s at hlay.off_attach + idx * 2
+        } else if (kind == 2u) {
             let base = hlay.off_attach + idx * 2u;
             let a0 = cons_buf[base];
             let a1 = cons_buf[base + 1u];
@@ -361,6 +602,114 @@ fn eval_vertex_constraints(i: u32) {
                 g_acc = g_acc + stiff * (pos[i].xyz - a0.xyz);
                 h_diag = h_diag + vec3<f32>(stiff);
             }
+        } else if (kind == 3u) {
+            let sbase = hlay.off_cord_segs + idx * 4u;
+            let s0 = cons_buf[sbase];
+            let s1 = cons_buf[sbase + 1u];
+            let s2 = cons_buf[sbase + 2u];
+            let s3 = cons_buf[sbase + 3u];
+            let a0 = bitcast<u32>(s0.x);
+            let a1 = bitcast<u32>(s0.y);
+            let a2 = bitcast<u32>(s0.z);
+            let b0 = bitcast<u32>(s0.w);
+            let b1 = bitcast<u32>(s1.x);
+            let b2 = bitcast<u32>(s1.y);
+            let cord_idx = bitcast<u32>(s1.z);
+            let wa = s2.xyz;
+            let wb = s3.xyz;
+            var w = -wa.x;
+            if (slot == 1u) { w = -wa.y; }
+            else if (slot == 2u) { w = -wa.z; }
+            else if (slot == 3u) { w = wb.x; }
+            else if (slot == 4u) { w = wb.y; }
+            else if (slot == 5u) { w = wb.z; }
+            if (abs(w) <= 1.0e-7) { continue; }
+
+            let cbase = hlay.off_cords + cord_idx * 2u;
+            let cm0 = cons_buf[cbase];
+            let cm1 = cons_buf[cbase + 1u];
+            let init_len = cm0.z;
+            let rest_len = cm0.w;
+            let k_cord = cm1.x;
+            let max_seg_len = cm1.y;
+            let rf = ramp_factor(ccfg.time_s, cm1.z, cm1.w);
+            let l_bar = mix(init_len, rest_len, rf);
+            let total_len = bitcast<f32>(atomicLoad(&hash_buf[hlay.off_cord_lens + cord_idx]));
+            let psi = psi_unilateral(total_len - l_bar);
+
+            let pa = wa.x * pos[a0].xyz + wa.y * pos[a1].xyz + wa.z * pos[a2].xyz;
+            let pb = wb.x * pos[b0].xyz + wb.y * pos[b1].xyz + wb.z * pos[b2].xyz;
+            let dv = pb - pa;
+            let len = max(length(dv), 1.0e-8);
+            let dir = dv / len;
+
+            var tension = k_cord * psi.x;
+            var k_ax = k_cord * psi.y;
+            var k_trans = tension / len;
+            if (max_seg_len > 0.0 && len > max_seg_len) {
+                let k_guard = k_cord * (max(rest_len, 1.0e-3) / max(max_seg_len, 1.0e-3));
+                let psig = psi_unilateral(len - max_seg_len);
+                tension = tension + k_guard * psig.x;
+                k_ax = k_ax + k_guard * psig.y;
+                k_trans = k_trans + k_guard * psig.x / len;
+            }
+            if (tension <= 0.0 && k_ax <= 0.0) { continue; }
+            let ww = w * w;
+            g_acc = g_acc + (w * tension) * dir;
+            h_diag = h_diag + ww * (k_trans * (vec3<f32>(1.0) - dir * dir) + k_ax * (dir * dir));
+            h_off = h_off + (ww * (k_ax - k_trans)) * vec3<f32>(dir.x * dir.y, dir.x * dir.z, dir.y * dir.z);
+        } else if (kind == 4u) {
+            let rbase = hlay.off_rods + idx * 2u;
+            let r0 = cons_buf[rbase];
+            let r1 = cons_buf[rbase + 1u];
+            let rf = ramp_factor(ccfg.time_s, r1.z, r1.w);
+            let w_rod = (r1.x / max(r0.w, 1.0e-6)) * rf;
+            if (w_rod <= 0.0) { continue; }
+
+            let v0 = bitcast<u32>(r0.x);
+            let v1 = bitcast<u32>(r0.y);
+            let v2 = bitcast<u32>(r0.z);
+            let a = pos[v1].xyz - pos[v0].xyz;
+            let b = pos[v2].xyz - pos[v1].xyz;
+            let la = length(a);
+            let lb = length(b);
+            if (la < 1.0e-6 || lb < 1.0e-6) { continue; }
+            let a_hat = a / la;
+            let b_hat = b / lb;
+            let chi = max(la * lb + dot(a, b), 1.0e-4 * la * lb);
+            let kb_vec = (2.0 / chi) * cross(a, b);
+            var res = kb_vec;
+            if (abs(r1.y) > 1.0e-6) {
+                let klen = length(kb_vec);
+                if (klen > 1.0e-6) {
+                    let kb_target = 2.0 * tan(0.5 * clamp(r1.y, -2.5, 2.5));
+                    res = kb_vec - kb_target * (kb_vec / klen);
+                }
+            }
+
+            let ua = lb * a_hat + b;
+            let ub = la * b_hat + a;
+            let ma0 = (-2.0 * cross(b, vec3<f32>(1.0, 0.0, 0.0)) - kb_vec * ua.x) / chi;
+            let ma1 = (-2.0 * cross(b, vec3<f32>(0.0, 1.0, 0.0)) - kb_vec * ua.y) / chi;
+            let ma2 = (-2.0 * cross(b, vec3<f32>(0.0, 0.0, 1.0)) - kb_vec * ua.z) / chi;
+            let mb0 = (2.0 * cross(a, vec3<f32>(1.0, 0.0, 0.0)) - kb_vec * ub.x) / chi;
+            let mb1 = (2.0 * cross(a, vec3<f32>(0.0, 1.0, 0.0)) - kb_vec * ub.y) / chi;
+            let mb2 = (2.0 * cross(a, vec3<f32>(0.0, 0.0, 1.0)) - kb_vec * ub.z) / chi;
+            var rc0 = -ma0;
+            var rc1 = -ma1;
+            var rc2 = -ma2;
+            if (slot == 1u) {
+                rc0 = ma0 - mb0;
+                rc1 = ma1 - mb1;
+                rc2 = ma2 - mb2;
+            } else if (slot == 2u) {
+                rc0 = mb0;
+                rc1 = mb1;
+                rc2 = mb2;
+            }
+            g_acc = g_acc + w_rod * vec3<f32>(dot(rc0, res), dot(rc1, res), dot(rc2, res));
+            h_diag = h_diag + w_rod * vec3<f32>(dot(rc0, rc0), dot(rc1, rc1), dot(rc2, rc2));
+            h_off = h_off + w_rod * vec3<f32>(dot(rc0, rc1), dot(rc0, rc2), dot(rc1, rc2));
         }
     }
 
@@ -443,7 +792,9 @@ fn hash_insert_cloth_tris(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(num_workgroups) nwg: vec3<u32>,
 ) {
-    let ti = lin_id(gid, nwg);
+    let local_i = lin_id(gid, nwg);
+    if (local_i >= detect_slice.y) { return; }
+    let ti = detect_slice.x + local_i;
     if (ti >= ccfg.n_tris || ccfg.self_contact == 0u) { return; }
     let t = cloth_tris[ti];
     let n = ccfg.n_verts;
@@ -472,7 +823,9 @@ fn detect_vt_pairs(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(num_workgroups) nwg: vec3<u32>,
 ) {
-    let v = lin_id(gid, nwg);
+    let local_v = lin_id(gid, nwg);
+    if (local_v >= detect_slice.y) { return; }
+    let v = detect_slice.x + local_v;
     let n = ccfg.n_verts;
     if (v >= n || ccfg.self_contact == 0u) { return; }
     let pv = state_buf[n + v].xyz; // xref
@@ -539,7 +892,9 @@ fn hash_insert_cloth_edges(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(num_workgroups) nwg: vec3<u32>,
 ) {
-    let ei = lin_id(gid, nwg);
+    let local_e = lin_id(gid, nwg);
+    if (local_e >= detect_slice.y) { return; }
+    let ei = detect_slice.x + local_e;
     if (ei >= hlay.n_edges || ccfg.self_contact == 0u || hlay.max_ee_pairs == 0u) { return; }
     let e = cloth_tris[hlay.off_edges + ei];
     let n = ccfg.n_verts;
@@ -567,7 +922,9 @@ fn detect_ee_pairs(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(num_workgroups) nwg: vec3<u32>,
 ) {
-    let e0 = lin_id(gid, nwg);
+    let local_e = lin_id(gid, nwg);
+    if (local_e >= detect_slice.y) { return; }
+    let e0 = detect_slice.x + local_e;
     if (e0 >= hlay.n_edges || ccfg.self_contact == 0u || hlay.max_ee_pairs == 0u) { return; }
     let n = ccfg.n_verts;
     let ed0 = cloth_tris[hlay.off_edges + e0];
@@ -690,7 +1047,9 @@ fn eval_ee_contact_grad(
     let cs = closest_seg_seg(xp0, xq0, xp1, xq1);
     let dv = cs.c1 - cs.c2;
     let d = length(dv);
-    let r = 2.0 * ccfg.cloth_radius;
+    let la = (layer_of_vert(ed0.x) + layer_of_vert(ed0.y)) / 2;
+    let lb = (layer_of_vert(ed1.x) + layer_of_vert(ed1.y)) / 2;
+    let r = 2.0 * ccfg.cloth_radius + layer_diff_offset(la, lb);
     if (d >= r || d <= 1.0e-7) { return; }
 
     let nrm = dv / d;
@@ -755,8 +1114,50 @@ fn eval_vt_contact_grad(
     let ct = closest_on_tri(xv, xa, xb, xc);
     let dv = xv - ct.p;
     let d = length(dv);
-    let r = 2.0 * ccfg.cloth_radius;
-    if (d >= r) { return; }
+    let lv = layer_of_vert(v);
+    let l_tri = (layer_of_vert(tri.x) + layer_of_vert(tri.y) + layer_of_vert(tri.z)) / 3;
+    let r = 2.0 * ccfg.cloth_radius + layer_diff_offset(lv, l_tri);
+
+    var pol_handled = false;
+    if (ccfg.polarity_k > 0.0 && lv != l_tri) {
+        let f_raw = cross(xb - xa, xc - xa);
+        let fl = length(f_raw);
+        if (fl > 1.0e-12) {
+            let tri_n = f_raw / fl;
+            if (lv > l_tri) {
+                let s_pq = dot(xv - ct.p, tri_n);
+                if (s_pq >= -3.0 * r && s_pq < r) {
+                    let gv_pol = -ccfg.polarity_k * (r - s_pq) * tri_n;
+                    let h_pol = ccfg.polarity_k * (tri_n * tri_n);
+                    let ho_pol = ccfg.polarity_k * vec3<f32>(tri_n.x * tri_n.y, tri_n.x * tri_n.z, tri_n.y * tri_n.z);
+                    scatter_vt_contact(v, gv_pol, h_pol, ho_pol);
+                    let ba = -ct.bary.x;
+                    let bb = -ct.bary.y;
+                    let bc = -ct.bary.z;
+                    scatter_vt_contact(tri.x, ba * gv_pol, (ba * ba) * h_pol, (ba * ba) * ho_pol);
+                    scatter_vt_contact(tri.y, bb * gv_pol, (bb * bb) * h_pol, (bb * bb) * ho_pol);
+                    scatter_vt_contact(tri.z, bc * gv_pol, (bc * bc) * h_pol, (bc * bc) * ho_pol);
+                    if (s_pq < 0.0) { pol_handled = true; }
+                }
+            } else {
+                let s_qp = dot(ct.p - xv, tri_n);
+                if (s_qp >= -3.0 * r && s_qp < r) {
+                    let gv_pol = ccfg.polarity_k * (r - s_qp) * tri_n;
+                    let h_pol = ccfg.polarity_k * (tri_n * tri_n);
+                    let ho_pol = ccfg.polarity_k * vec3<f32>(tri_n.x * tri_n.y, tri_n.x * tri_n.z, tri_n.y * tri_n.z);
+                    scatter_vt_contact(v, gv_pol, h_pol, ho_pol);
+                    let ba = -ct.bary.x;
+                    let bb = -ct.bary.y;
+                    let bc = -ct.bary.z;
+                    scatter_vt_contact(tri.x, ba * gv_pol, (ba * ba) * h_pol, (ba * ba) * ho_pol);
+                    scatter_vt_contact(tri.y, bb * gv_pol, (bb * bb) * h_pol, (bb * bb) * ho_pol);
+                    scatter_vt_contact(tri.z, bc * gv_pol, (bc * bc) * h_pol, (bc * bc) * ho_pol);
+                    if (s_qp < 0.0) { pol_handled = true; }
+                }
+            }
+        }
+    }
+    if (pol_handled || d >= r) { return; }
 
     var nrm = vec3<f32>(0.0, 1.0, 0.0);
     if (d > 1.0e-7) {
@@ -1035,7 +1436,9 @@ fn detect_body_cands(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(num_workgroups) nwg: vec3<u32>,
 ) {
-    let i = lin_id(gid, nwg);
+    let local_i = lin_id(gid, nwg);
+    if (local_i >= detect_slice.y) { return; }
+    let i = detect_slice.x + local_i;
     let n = ccfg.n_verts;
     if (i >= n || ccfg.off_col_cands == 0u) { return; }
     let base = ccfg.off_col_cands + i * 13u;
@@ -1207,7 +1610,11 @@ fn dat_vt_pass(
         return;
     }
 
-    let g = ccfg.dat_gamma;
+    let r_layer = layer_diff_offset(
+        layer_of_vert(v),
+        (layer_of_vert(tri.x) + layer_of_vert(tri.y) + layer_of_vert(tri.z)) / 3,
+    );
+    let g = ccfg.dat_gamma * select(1.0, clamp((d - r_layer) / max(d, 1.0e-6), 0.15, 1.0), r_layer > 0.0);
     push_dat_t(v, side_scalar(pl, 1.0, xv, dxv, g));
     push_dat_t(tri.x, side_scalar(pl, -1.0, xa, dxa, g));
     push_dat_t(tri.y, side_scalar(pl, -1.0, xb, dxb, g));
@@ -1256,7 +1663,11 @@ fn dat_ee_pass(
         return;
     }
 
-    let g = ccfg.dat_gamma;
+    let r_layer = layer_diff_offset(
+        (layer_of_vert(ed0.x) + layer_of_vert(ed0.y)) / 2,
+        (layer_of_vert(ed1.x) + layer_of_vert(ed1.y)) / 2,
+    );
+    let g = ccfg.dat_gamma * select(1.0, clamp((d - r_layer) / max(d, 1.0e-6), 0.15, 1.0), r_layer > 0.0);
     push_dat_t(ed0.x, side_scalar(pl, 1.0, p0, dx_p0, g));
     push_dat_t(ed0.y, side_scalar(pl, 1.0, q0, dx_q0, g));
     push_dat_t(ed1.x, side_scalar(pl, -1.0, p1, dx_p1, g));

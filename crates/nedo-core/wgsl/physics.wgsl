@@ -41,6 +41,10 @@ struct PhysConfig {
     off_vtet_items: u32,
     off_vc_off: u32,
     off_vc_items: u32,
+    n_cords: u32,
+    n_rods: u32,
+    _pad3: u32,
+    _pad4: u32,
 }
 
 struct TriData {
@@ -54,6 +58,7 @@ struct TriData {
 struct HingeData {
     idx: vec4<u32>,      // (o0, o1, p, q)
     params: vec4<f32>,   // (theta0, len0, kb, kappa_b)
+    crease: vec4<f32>,   // (stiffness_scale, ramp_start, ramp_dur, theta_target)
 }
 
 struct TetData {
@@ -323,7 +328,13 @@ fn hinge_grad(
     h_diag: ptr<function, vec3<f32>>,
     h_off: ptr<function, vec3<f32>>,
 ) -> vec3<f32> {
-    let kb = hg.params.z;
+    var kb = hg.params.z;
+    var theta0 = hg.params.x;
+    if (hg.crease.y >= 0.0) {
+        let rf = phys_ramp(pcfg.time_s, hg.crease.y, hg.crease.z);
+        theta0 = mix(theta0, hg.crease.w, rf);
+        kb = kb * (1.0 + rf * (hg.crease.x - 1.0));
+    }
     let kappa_b = hg.params.w;
     if (kb <= 0.0 && kappa_b <= 0.0) { return vec3<f32>(0.0); }
     let xo0 = pos[hg.idx.x].xyz;
@@ -345,7 +356,7 @@ fn hinge_grad(
     let theta = atan2(dot(cross(u1, u2), eh), dot(u1, u2));
 
     let len0 = hg.params.y;
-    var coeff = kb * len0 * wrap_angle(theta - hg.params.x);
+    var coeff = kb * len0 * wrap_angle(theta - theta0);
     var k_eff = kb * len0;
     if (kappa_b > 0.0) {
         let xto0 = state_buf[hg.idx.x].xyz;
@@ -649,4 +660,30 @@ fn finish_velocity(
     if (x.w <= 0.0) { return; }
     let v = (x.xyz - state_buf[i].xyz) * pcfg.inv_h;
     state_buf[2u * n + i] = vec4<f32>(v, 0.0);
+}
+
+@compute @workgroup_size(64)
+fn update_inv_mass(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let i = lin_id(gid, nwg);
+    let n = pcfg.n_verts;
+    if (i >= n) { return; }
+    let x = pos[i];
+    if (x.w <= 0.0) { return; }
+    let t0 = topo[pcfg.off_vt_off + i];
+    let t1 = topo[pcfg.off_vt_off + i + 1u];
+    var mass = 0.0;
+    for (var a = t0; a < t1; a++) {
+        let item = topo[pcfg.off_vt_items + a];
+        let td = tris[item >> 2u];
+        mass = mass + td.params.x * td.press_ramp.w * (1.0 / 3.0);
+    }
+    if (mass > 0.0) {
+        let inv_m = 1.0 / mass;
+        pos[i].w = inv_m;
+        state_buf[i].w = inv_m;
+        state_buf[n + i].w = inv_m;
+    }
 }

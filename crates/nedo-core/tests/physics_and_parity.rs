@@ -181,6 +181,7 @@ fn barycentric_seams_close_two_panels() {
             damping: 1.5,
             ramp_start: 0.0,
             ramp_duration: 0.05,
+            ..Default::default()
         });
     }
 
@@ -237,6 +238,7 @@ fn springs_and_compliant_attachments_hold_load() {
         rest_len: 0.25,
         stiffness: 50.0,
         damping: 0.5,
+        ..Default::default()
     });
     let cfg = SimConfig {
         dt: 1.0 / 200.0,
@@ -647,6 +649,7 @@ fn seam_exclusion_closes_gathered_seam_with_self_contact() {
                 damping: 0.5,
                 ramp_start: 0.0,
                 ramp_duration: 0.05,
+                ..Default::default()
             });
         }
     }
@@ -787,6 +790,7 @@ fn symmetric_seams_and_collider_preserve_lateral_symmetry() {
                 damping: 1.5,
                 ramp_start: 0.0,
                 ramp_duration: 0.25,
+                ..Default::default()
             });
         }
     }
@@ -1025,6 +1029,7 @@ fn stiff_seamed_waistband_holds_on_tapered_cone() {
                 damping: 2.5,
                 ramp_start: 0.0,
                 ramp_duration: 0.0,
+                ..Default::default()
             });
             let la0 = (j * nx) as u32;
             let la1 = ((j + 1) * nx) as u32;
@@ -1042,6 +1047,7 @@ fn stiff_seamed_waistband_holds_on_tapered_cone() {
                 damping: 2.5,
                 ramp_start: 0.0,
                 ramp_duration: 0.0,
+                ..Default::default()
             });
         }
     }
@@ -1245,4 +1251,438 @@ fn colored_gs_speed_and_colors() {
         st.nonfinite
     );
     assert_eq!(st.nonfinite, 0);
+}
+
+#[test]
+fn crease_rule_folds_flat_hinge_to_target_angle() {
+    let gpu = NedoGpu::new_headless().expect("GPU adapter");
+    // 2 triangles sharing edge (1, 2): o0 = 0, o1 = 3, p = 1, q = 2.
+    let mut prob = Problem {
+        positions: vec![
+            [-0.1, 0.0, 0.0],
+            [0.0, 0.0, -0.05],
+            [0.0, 0.0, 0.05],
+            [0.1, 0.0, 0.0],
+        ],
+        velocities: vec![[0.0; 3]; 4],
+        masses: vec![0.01; 4],
+        pinned: vec![false, true, true, false],
+        uv: vec![
+            [-0.1, -0.05],
+            [0.0, -0.05],
+            [0.0, 0.05],
+            [0.1, 0.05],
+        ],
+        tris: vec![[0, 1, 2], [3, 2, 1]],
+        tri_material: vec![0, 0],
+        materials: vec![ClothMaterial::isotropic(200.0, 100.0, 5e-3, 0.2)],
+        ..Default::default()
+    };
+    let target_angle = std::f64::consts::FRAC_PI_3; // +60 deg mountain fold
+    prob.creases.insert(
+        (1, 2),
+        nedo_core::CreaseRule {
+            rest_angle_rad: target_angle,
+            stiffness_scale: 4.0,
+            ramp_start: 0.0,
+            ramp_duration: 0.0,
+        },
+    );
+    let cfg = SimConfig {
+        dt: 1.0 / 120.0,
+        iterations: 30,
+        gravity: [0.0, 0.0, 0.0],
+        damping_rate: 12.0,
+        self_contact: false,
+        enable_dat: false,
+        colored_gauss_seidel: true,
+        ..Default::default()
+    };
+    let mut solver = NedoSolver::new(gpu, &prob, cfg).expect("solver");
+    solver.step_many(120);
+    let pos = solver.read_positions().expect("pos");
+    // Mountain fold moves o0 and o1 downward (-y) when normals point +y
+    let p = glam::DVec3::from_array([pos[1][0] as f64, pos[1][1] as f64, pos[1][2] as f64]);
+    let q = glam::DVec3::from_array([pos[2][0] as f64, pos[2][1] as f64, pos[2][2] as f64]);
+    let o0 = glam::DVec3::from_array([pos[0][0] as f64, pos[0][1] as f64, pos[0][2] as f64]);
+    let o1 = glam::DVec3::from_array([pos[3][0] as f64, pos[3][1] as f64, pos[3][2] as f64]);
+    let e = (q - p).normalize();
+    let u1 = (p - o0).cross(q - o0).normalize();
+    let u2 = (q - o1).cross(p - o1).normalize();
+    let theta = u1.cross(u2).dot(e).atan2(u1.dot(u2));
+    assert!(
+        (theta - target_angle).abs() < 0.08,
+        "crease dihedral {theta:.4} did not reach target {target_angle:.4}"
+    );
+}
+
+#[test]
+fn tension_only_spring_exerts_zero_push_under_compression() {
+    let gpu = NedoGpu::new_headless().expect("GPU adapter");
+    // Two free vertices initially closer than rest_len (compressed)
+    let prob = Problem {
+        positions: vec![[0.0, 0.0, 0.0], [0.05, 0.0, 0.0]],
+        velocities: vec![[0.0; 3]; 2],
+        masses: vec![0.05; 2],
+        pinned: vec![false, false],
+        springs: vec![Spring {
+            a: 0,
+            b: 1,
+            rest_len: 0.20,
+            stiffness: 5000.0,
+            damping: 0.0,
+            response: nedo_core::SpringResponse::TensionOnly,
+            ramp_start: 0.0,
+            ramp_duration: 0.0,
+        }],
+        ..Default::default()
+    };
+    let cfg = SimConfig {
+        dt: 1.0 / 120.0,
+        iterations: 16,
+        gravity: [0.0, 0.0, 0.0],
+        self_contact: false,
+        enable_dat: false,
+        colored_gauss_seidel: true,
+        ..Default::default()
+    };
+    let mut solver = NedoSolver::new(gpu, &prob, cfg).expect("solver");
+    solver.step_many(30);
+    let pos = solver.read_positions().expect("pos");
+    let d = (pos[1][0] - pos[0][0]) as f64;
+    assert!(
+        (d - 0.05).abs() < 1e-6,
+        "TensionOnly compressed spring pushed vertices apart: d={d:.6}"
+    );
+}
+
+#[test]
+fn sliding_cord_equalizes_tension_across_segments() {
+    let gpu = NedoGpu::new_headless().expect("GPU adapter");
+    // 2 triangles, 3-segment cord: seg 0 (v0-v1), seg 1 (v1-v2), seg 2 (v2-v3)
+    // Pin outer ends (0 and 3) at x=0 and x=0.21 (total=0.21, rest=0.24 initially, or rest=0.15 stretched!)
+    // Actually: pin 0 at x=0, 3 at x=0.24; v1 and v2 are free! Equal tension places v1 at 0.08, v2 at 0.16 regardless of starting point!
+    let mut prob = build_grid(4, 2, 0.24, 0.05, 0.0, 0.0);
+    prob.pinned[0] = true;
+    prob.pinned[4] = true;
+    prob.pinned[3] = true;
+    prob.pinned[7] = true;
+    // Perturb interior vertex 1 close to 0 so segments start unequal: [0.02, 0.14, 0.08]
+    prob.positions[1][0] -= 0.06;
+    prob.positions[5][0] -= 0.06;
+    prob.sliding_cords.push(nedo_core::SlidingCord {
+        segments: vec![
+            nedo_core::CordSegment {
+                tri_a: [0, 1, 4],
+                bary_a: [1.0, 0.0, 0.0],
+                tri_b: [0, 1, 4],
+                bary_b: [0.0, 1.0, 0.0],
+            },
+            nedo_core::CordSegment {
+                tri_a: [1, 2, 5],
+                bary_a: [1.0, 0.0, 0.0],
+                tri_b: [1, 2, 5],
+                bary_b: [0.0, 1.0, 0.0],
+            },
+            nedo_core::CordSegment {
+                tri_a: [2, 3, 6],
+                bary_a: [1.0, 0.0, 0.0],
+                tri_b: [2, 3, 6],
+                bary_b: [0.0, 1.0, 0.0],
+            },
+        ],
+        initial_total_length_m: 0.24,
+        rest_total_length_m: 0.15,
+        axial_modulus_n: 800.0,
+        max_segment_length_m: None,
+        ramp_start: 0.0,
+        ramp_duration: 0.0,
+    });
+    let cfg = SimConfig {
+        dt: 1.0 / 120.0,
+        iterations: 30,
+        gravity: [0.0, 0.0, 0.0],
+        damping_rate: 10.0,
+        self_contact: false,
+        enable_dat: false,
+        colored_gauss_seidel: true,
+        ..Default::default()
+    };
+    let mut solver = NedoSolver::new(gpu, &prob, cfg).expect("solver");
+    solver.step_many(120);
+    let pos = solver.read_positions().expect("pos");
+    let l0 = (pos[1][0] - pos[0][0]).abs();
+    let l1 = (pos[2][0] - pos[1][0]).abs();
+    let l2 = (pos[3][0] - pos[2][0]).abs();
+    assert!(
+        (l0 - l1).abs() < 0.01 && (l1 - l2).abs() < 0.01,
+        "sliding cord did not equalize segment lengths: l0={l0:.4}, l1={l1:.4}, l2={l2:.4}"
+    );
+}
+
+#[test]
+fn rod_bend_resists_transverse_bending() {
+    let gpu = NedoGpu::new_headless().expect("GPU adapter");
+    // 3 vertices on a straight horizontal strip: v0=(0,0,0) pinned, v1=(0.05,0,0) pinned, v2=(0.10,0,0) free under gravity
+    let make_cantilever = |ei: f32| -> f32 {
+        let g = gpu.clone();
+        let mut prob = build_grid(3, 2, 0.10, 0.04, 0.0, 0.0);
+        // Lay flat in XZ so gravity (-Y) bends transverse to the sheet
+        for idx in 0..prob.positions.len() {
+            let u = prob.uv[idx][0];
+            let v = prob.uv[idx][1];
+            prob.positions[idx] = [u, 0.0, v];
+        }
+        prob.materials[0] = ClothMaterial::isotropic(1000.0, 500.0, 1e-6, 0.5);
+        prob.masses = lumped_cloth_masses(prob.positions.len(), &prob.tris, &prob.uv, 0.5);
+        prob.pinned[0] = true;
+        prob.pinned[1] = true;
+        prob.pinned[3] = true;
+        prob.pinned[4] = true;
+        if ei > 0.0 {
+            prob.rod_bends.push(nedo_core::RodBend {
+                verts: [0, 1, 2],
+                l_bar: 0.05,
+                ei,
+                phi0: 0.0,
+                ramp: [0.0, 0.0],
+            });
+            prob.rod_bends.push(nedo_core::RodBend {
+                verts: [3, 4, 5],
+                l_bar: 0.05,
+                ei,
+                phi0: 0.0,
+                ramp: [0.0, 0.0],
+            });
+        }
+        let cfg = SimConfig {
+            dt: 1.0 / 120.0,
+            iterations: 30,
+            damping_rate: 8.0,
+            self_contact: false,
+            enable_dat: false,
+            colored_gauss_seidel: true,
+            ..Default::default()
+        };
+        let mut solver = NedoSolver::new(g, &prob, cfg).expect("solver");
+        solver.step_many(100);
+        let pos = solver.read_positions().expect("pos");
+        pos[2][1]
+    };
+    let y_limp = make_cantilever(0.0);
+    let y_boned = make_cantilever(5.0e-3);
+    assert!(
+        y_boned > y_limp + 0.005,
+        "rod bend did not resist cantilever sag: y_boned={y_boned:.5}, y_limp={y_limp:.5}"
+    );
+}
+
+#[test]
+fn al_seam_with_normal_offset_holds_lapped_stack_offset() {
+    let gpu = NedoGpu::new_headless().expect("GPU adapter");
+    // Panel B pinned flat in XZ (normal +Y), Panel A sits above it and is pulled to normal_offset_m = 0.005
+    let mut prob_a = build_grid(3, 3, 0.1, 0.1, 0.02, 0.0);
+    // Rotate panel A into XZ plane at y = 0.02
+    for (j, row) in (0..3).enumerate() {
+        let _ = j;
+        for i in 0..3 {
+            let idx = row * 3 + i;
+            let u = prob_a.uv[idx][0];
+            let v = prob_a.uv[idx][1];
+            prob_a.positions[idx] = [u - 0.05, 0.02, v - 0.05];
+        }
+    }
+    let mut prob_b = build_grid(3, 3, 0.1, 0.1, 0.0, 0.0);
+    for row in 0..3 {
+        for i in 0..3 {
+            let idx = row * 3 + i;
+            let u = prob_b.uv[idx][0];
+            let v = prob_b.uv[idx][1];
+            prob_b.positions[idx] = [u - 0.05, 0.0, v - 0.05];
+            prob_b.pinned[idx] = true;
+        }
+    }
+    let base_b = prob_a.positions.len() as u32;
+    prob_a.positions.extend_from_slice(&prob_b.positions);
+    prob_a.velocities.extend_from_slice(&prob_b.velocities);
+    prob_a.masses.extend_from_slice(&prob_b.masses);
+    prob_a.pinned.extend_from_slice(&prob_b.pinned);
+    prob_a.uv.extend_from_slice(&prob_b.uv);
+    for t in &prob_b.tris {
+        prob_a.tris.push([t[0] + base_b, t[1] + base_b, t[2] + base_b]);
+        prob_a.tri_material.push(0);
+    }
+    // Pin corners of A? No, attach center of A to center of B with normal_offset_m = 0.005
+    // Pin A edges in XZ? Actually just pin all 9 vertices of B and attach center vertex 4 of A to center vertex 4 of B
+    prob_a.seams.push(SeamSample {
+        tri_a: [4, 5, 7],
+        bary_a: [1.0, 0.0, 0.0],
+        tri_b: [base_b + 4, base_b + 5, base_b + 7],
+        bary_b: [1.0, 0.0, 0.0],
+        rest_len: 0.0,
+        stiffness: 2000.0,
+        damping: 2.0,
+        ramp_start: 0.0,
+        ramp_duration: 0.0,
+        response: nedo_core::SpringResponse::Bilateral,
+        normal_offset_m: 0.005,
+        al_enabled: true,
+        exclude_self_contact: true,
+    });
+    let cfg = SimConfig {
+        dt: 1.0 / 120.0,
+        iterations: 24,
+        gravity: [0.0, -9.80665, 0.0],
+        damping_rate: 8.0,
+        self_contact: false,
+        enable_dat: false,
+        colored_gauss_seidel: true,
+        ..Default::default()
+    };
+    let mut solver = NedoSolver::new(gpu, &prob_a, cfg).expect("solver");
+    solver.step_many(120);
+    let pos = solver.read_positions().expect("pos");
+    // Normal of tri_b (base+4, base+5, base+7): note grid winding in build_grid
+    let pb0 = glam::DVec3::from_array([pos[(base_b + 4) as usize][0] as f64, pos[(base_b + 4) as usize][1] as f64, pos[(base_b + 4) as usize][2] as f64]);
+    let pb1 = glam::DVec3::from_array([pos[(base_b + 5) as usize][0] as f64, pos[(base_b + 5) as usize][1] as f64, pos[(base_b + 5) as usize][2] as f64]);
+    let pb2 = glam::DVec3::from_array([pos[(base_b + 7) as usize][0] as f64, pos[(base_b + 7) as usize][1] as f64, pos[(base_b + 7) as usize][2] as f64]);
+    let n_b = (pb1 - pb0).cross(pb2 - pb0).normalize();
+    let target = pb0 + 0.005 * n_b;
+    let pa = glam::DVec3::from_array([pos[4][0] as f64, pos[4][1] as f64, pos[4][2] as f64]);
+    let err = (pa - target).length();
+    assert!(
+        err < 0.0008,
+        "AL seam normal_offset error {err:.5}m exceeds 0.8mm"
+    );
+}
+
+#[test]
+fn layer_order_contact_increases_clearance() {
+    let gpu = NedoGpu::new_headless().expect("GPU adapter");
+    // Two horizontal squares: bottom B pinned at y=0 (layer 0), top A resting on B (layer 16 -> +4mm clearance)
+    let make_gap = |layer_a: i32| -> f32 {
+        let g = gpu.clone();
+        let mut a = build_grid(4, 4, 0.12, 0.12, 0.0, 0.0);
+        for row in 0..4 {
+            for i in 0..4 {
+                let idx = row * 4 + i;
+                a.positions[idx] = [a.uv[idx][0] - 0.06, 0.006, a.uv[idx][1] - 0.06];
+            }
+        }
+        let mut b = build_grid(4, 4, 0.12, 0.12, 0.0, 0.0);
+        for row in 0..4 {
+            for i in 0..4 {
+                let idx = row * 4 + i;
+                b.positions[idx] = [b.uv[idx][0] - 0.06, 0.0, b.uv[idx][1] - 0.06];
+                b.pinned[idx] = true;
+            }
+        }
+        let n_a = a.positions.len();
+        let base_b = n_a as u32;
+        a.positions.extend_from_slice(&b.positions);
+        a.velocities.extend_from_slice(&b.velocities);
+        a.masses.extend_from_slice(&b.masses);
+        a.pinned.extend_from_slice(&b.pinned);
+        a.uv.extend_from_slice(&b.uv);
+        for t in &b.tris {
+            a.tris.push([t[0] + base_b, t[1] + base_b, t[2] + base_b]);
+            a.tri_material.push(0);
+        }
+        a.vert_layers = vec![layer_a; n_a];
+        a.vert_layers.extend(std::iter::repeat_n(0, b.positions.len()));
+        let cfg = SimConfig {
+            dt: 1.0 / 120.0,
+            iterations: 24,
+            damping_rate: 8.0,
+            self_contact: true,
+            cloth_contact_radius: 0.001,
+            cloth_contact_stiffness: 5.0e3,
+            enable_dat: true,
+            colored_gauss_seidel: true,
+            ..Default::default()
+        };
+        let mut solver = NedoSolver::new(g, &a, cfg).expect("solver");
+        solver.step_many(60);
+        let pos = solver.read_positions().expect("pos");
+        pos[5][1]
+    };
+    let y_same = make_gap(0);
+    let y_outer = make_gap(16);
+    assert!(
+        y_outer > y_same + 0.002,
+        "layer_order did not increase clearance: y_outer={y_outer:.5}, y_same={y_same:.5}"
+    );
+}
+
+#[test]
+fn resumable_chunking_matches_step_many_bit_exactly() {
+    let gpu = NedoGpu::new_headless().expect("GPU adapter");
+    let mut prob = build_grid(8, 8, 0.3, 0.3, 0.5, 0.0);
+    prob.pinned[0] = true;
+    prob.pinned[7] = true;
+    let cfg = SimConfig {
+        dt: 1.0 / 120.0,
+        iterations: 12,
+        self_contact: true,
+        enable_dat: true,
+        chebyshev_rho: Some(0.92),
+        colored_gauss_seidel: true,
+        ..Default::default()
+    };
+    let mut s_whole = NedoSolver::new(gpu.clone(), &prob, cfg.clone()).expect("whole");
+    s_whole.step_many(5);
+    s_whole.gpu.sync();
+    let p_whole = s_whole.read_positions().expect("p_whole");
+
+    let mut s_chunk = NedoSolver::new(gpu, &prob, cfg).expect("chunk");
+    for _ in 0..5 {
+        s_chunk.begin_resumable_step_time();
+        for ch in s_chunk.step_chunks(2) {
+            s_chunk.encode_ops(&ch.ops);
+            s_chunk.gpu.sync();
+        }
+    }
+    let p_chunk = s_chunk.read_positions().expect("p_chunk");
+    let mut max_diff = 0.0f32;
+    for (a, b) in p_whole.iter().zip(&p_chunk) {
+        for k in 0..3 {
+            max_diff = max_diff.max((a[k] - b[k]).abs());
+        }
+    }
+    assert!(
+        max_diff <= 1e-6,
+        "resumable level-2 chunking diverged from step_many: max_diff={max_diff}"
+    );
+}
+
+#[test]
+fn live_material_update_changes_extension() {
+    let gpu = NedoGpu::new_headless().expect("GPU adapter");
+    let mut prob = build_grid(5, 5, 0.2, 0.2, 0.4, 0.0);
+    prob.pinned[0] = true;
+    prob.pinned[4] = true;
+    prob.materials = vec![ClothMaterial::isotropic(1000.0, 500.0, 5e-4, 0.5)];
+    prob.masses = lumped_cloth_masses(prob.positions.len(), &prob.tris, &prob.uv, 0.5);
+    let cfg = SimConfig {
+        dt: 1.0 / 120.0,
+        iterations: 24,
+        damping_rate: 8.0,
+        self_contact: false,
+        enable_dat: false,
+        colored_gauss_seidel: true,
+        ..Default::default()
+    };
+    let mut solver = NedoSolver::new(gpu, &prob, cfg).expect("solver");
+    solver.step_many(60);
+    let y_stiff = solver.read_positions().expect("y_stiff")[22][1];
+
+    // Live soften the membrane by 500x
+    let soft = vec![ClothMaterial::isotropic(2.0, 1.0, 5e-4, 0.5)];
+    solver.update_materials(&soft).expect("update_materials");
+    solver.step_many(120);
+    let y_soft = solver.read_positions().expect("y_soft")[22][1];
+    assert!(
+        y_soft < y_stiff - 0.01,
+        "LiveMaterialUpdate did not soften cloth: y_stiff={y_stiff:.4}, y_soft={y_soft:.4}"
+    );
 }

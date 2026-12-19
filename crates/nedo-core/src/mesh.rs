@@ -97,14 +97,30 @@ impl TetMaterial {
     }
 }
 
+/// Force-response law for distance constraints (springs and seams).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum SpringResponse {
+    /// Resists both extension and compression.
+    #[default]
+    Bilateral = 0,
+    /// Tension-only (C2 unilateral cubic transition): active only when `len > rest_len`.
+    TensionOnly = 1,
+    /// Compression-only (C2 unilateral cubic transition): active only when `len < rest_len`.
+    CompressionOnly = 2,
+}
+
 /// Point-to-point spring constraint.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Spring {
     pub a: u32,
     pub b: u32,
     pub rest_len: f64,
     pub stiffness: f64,
     pub damping: f64,
+    pub response: SpringResponse,
+    pub ramp_start: f64,
+    pub ramp_duration: f64,
 }
 
 /// Barycentric seam sample joining two triangle points (garment sewing / `StitchEnergy`).
@@ -119,6 +135,81 @@ pub struct SeamSample {
     pub damping: f64,
     pub ramp_start: f64,
     pub ramp_duration: f64,
+    pub response: SpringResponse,
+    pub normal_offset_m: f64,
+    pub al_enabled: bool,
+    pub exclude_self_contact: bool,
+}
+
+impl Default for SeamSample {
+    fn default() -> Self {
+        Self {
+            tri_a: [0; 3],
+            bary_a: [1.0, 0.0, 0.0],
+            tri_b: [0; 3],
+            bary_b: [1.0, 0.0, 0.0],
+            rest_len: 0.0,
+            stiffness: 0.0,
+            damping: 0.0,
+            ramp_start: 0.0,
+            ramp_duration: 0.0,
+            response: SpringResponse::Bilateral,
+            normal_offset_m: 0.0,
+            al_enabled: false,
+            exclude_self_contact: true,
+        }
+    }
+}
+
+/// Per-hinge explicit crease target dihedral angle & stiffness multiplier.
+#[derive(Clone, Copy, Debug)]
+pub struct CreaseRule {
+    pub rest_angle_rad: f64,
+    pub stiffness_scale: f64,
+    pub ramp_start: f64,
+    pub ramp_duration: f64,
+}
+
+impl Default for CreaseRule {
+    fn default() -> Self {
+        Self {
+            rest_angle_rad: 0.0,
+            stiffness_scale: 1.0,
+            ramp_start: 0.0,
+            ramp_duration: 0.0,
+        }
+    }
+}
+
+/// One segment of a continuous sliding cord constraint.
+#[derive(Clone, Copy, Debug)]
+pub struct CordSegment {
+    pub tri_a: [u32; 3],
+    pub bary_a: [f64; 3],
+    pub tri_b: [u32; 3],
+    pub bary_b: [f64; 3],
+}
+
+/// Continuous multi-segment sliding cord (corset lacing / drawstring casing).
+#[derive(Clone, Debug, Default)]
+pub struct SlidingCord {
+    pub segments: Vec<CordSegment>,
+    pub initial_total_length_m: f64,
+    pub rest_total_length_m: f64,
+    pub axial_modulus_n: f64,
+    pub max_segment_length_m: Option<f64>,
+    pub ramp_start: f64,
+    pub ramp_duration: f64,
+}
+
+/// Discrete 3-vertex Kirchhoff rod bending element (boning / busks / underwires).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RodBend {
+    pub verts: [u32; 3],
+    pub l_bar: f32,
+    pub ei: f32,
+    pub phi0: f32,
+    pub ramp: [f32; 2],
 }
 
 /// Compliant attachment pulling vertex `v` toward `target` with spring stiffness `k`.
@@ -186,6 +277,16 @@ pub struct SimConfig {
     pub min_iso_bound: Option<f64>,
     /// Enable vertex-colored Gauss-Seidel sweeps (`1.0 * H^-1 (-g)` per color) instead of simultaneous Jacobi updates (default `false`).
     pub colored_gauss_seidel: bool,
+    /// Cross-layer contact clearance increment per composite layer difference (default `0.00025` m).
+    pub layer_clearance: f64,
+    /// Augmented-Lagrangian step factor `gamma` for unwelded seams (default `0.85`).
+    pub al_gamma: f64,
+    /// Augmented-Lagrangian force norm clamp `F_max` in N (default `250.0`).
+    pub al_fmax: f64,
+    /// Substeps between AL multiplier updates (default `4`).
+    pub al_update_interval: u32,
+    /// Phase-1 layer polarity outward bias stiffness in N/m (`0.0` = disabled).
+    pub layer_polarity_k: f64,
 }
 
 impl Default for SimConfig {
@@ -214,6 +315,11 @@ impl Default for SimConfig {
             chebyshev_rho: None,
             use_neural_direction: true,
             colored_gauss_seidel: false,
+            layer_clearance: 0.00025,
+            al_gamma: 0.85,
+            al_fmax: 250.0,
+            al_update_interval: 4,
+            layer_polarity_k: 0.0,
         }
     }
 }
@@ -251,6 +357,14 @@ pub struct Problem {
     pub ground_y: Option<f64>,
     pub ground_stiffness: f64,
     pub ground_friction: f64,
+    /// Per-edge explicit crease rest dihedral rules keyed by `(v0.min(v1), v0.max(v1))`.
+    pub creases: BTreeMap<(u32, u32), CreaseRule>,
+    /// Coupled multi-segment sliding cords (lacing / drawstring casings).
+    pub sliding_cords: Vec<SlidingCord>,
+    /// Discrete 3-vertex Kirchhoff rod bends (boning / busks / underwires).
+    pub rod_bends: Vec<RodBend>,
+    /// Per-vertex composite layer index `16 * layer_order + sub_layer` (empty = all 0).
+    pub vert_layers: Vec<i32>,
 }
 
 /// Compressed sparse row table.
@@ -284,6 +398,10 @@ pub struct Topology {
     pub hinge_theta0: Vec<f32>,
     pub hinge_kb: Vec<f32>,
     pub hinge_kappa_b: Vec<f32>,
+    /// Adjacent triangle indices `(t0, t1)` for each interior hinge.
+    pub hinge_tris: Vec<[u32; 2]>,
+    /// Hinge crease overrides parallel to `hinges` (`Some` when authored via `Problem::creases`).
+    pub hinge_creases: Vec<Option<CreaseRule>>,
     /// 1-ring graph CSR including self-loop (for NeDO GNN mean aggregation).
     pub graph: Csr,
     /// Vertex -> packed `(tri_idx << 2) | corner`.
@@ -292,7 +410,7 @@ pub struct Topology {
     pub vert_hinges: Csr,
     /// Vertex -> packed `(tet_idx << 2) | corner`.
     pub vert_tets: Csr,
-    /// Vertex -> incident constraint items `(kind << 30) | (slot << 27) | idx`.
+    /// Vertex -> incident constraint items `(kind << 29) | (slot << 26) | idx`.
     pub vert_cons: Csr,
     /// Vertex -> seam-partner vertices excluded from cloth-cloth self-contact.
     pub seam_excl: Csr,
@@ -305,13 +423,10 @@ pub struct Topology {
 }
 
 fn compute_vertex_coloring(
-    n: usize,
-    tris: &[[u32; 3]],
+    prob: &Problem,
     hinges: &[[u32; 4]],
-    tets: &[[u32; 4]],
-    springs: &[Spring],
-    seams: &[SeamSample],
 ) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let n = prob.positions.len();
     let mut adj: Vec<Vec<u32>> = vec![Vec::new(); n];
     let mut add_clique = |verts: &[u32]| {
         for (i, &a) in verts.iter().enumerate() {
@@ -323,36 +438,47 @@ fn compute_vertex_coloring(
             }
         }
     };
-    for tri in tris {
+    for tri in &prob.tris {
         add_clique(tri);
     }
     for h in hinges {
         add_clique(h);
     }
-    for tet in tets {
+    for tet in &prob.tets {
         add_clique(tet);
     }
-    for sp in springs {
+    for sp in &prob.springs {
         add_clique(&[sp.a, sp.b]);
     }
-    for sm in seams {
+    let mut add_bary_pair = |tri_a: [u32; 3], bary_a: [f64; 3], tri_b: [u32; 3], bary_b: [f64; 3]| {
         let mut verts = Vec::with_capacity(6);
         for c in 0..3 {
-            if sm.bary_a[c] > 1e-4 {
-                verts.push(sm.tri_a[c]);
+            if bary_a[c] > 1e-4 {
+                verts.push(tri_a[c]);
             }
         }
         for c in 0..3 {
-            if sm.bary_b[c] > 1e-4 {
-                verts.push(sm.tri_b[c]);
+            if bary_b[c] > 1e-4 {
+                verts.push(tri_b[c]);
             }
         }
         if verts.len() < 2 {
             verts.clear();
-            verts.extend_from_slice(&sm.tri_a);
-            verts.extend_from_slice(&sm.tri_b);
+            verts.extend_from_slice(&tri_a);
+            verts.extend_from_slice(&tri_b);
         }
         add_clique(&verts);
+    };
+    for sm in &prob.seams {
+        add_bary_pair(sm.tri_a, sm.bary_a, sm.tri_b, sm.bary_b);
+    }
+    for cord in &prob.sliding_cords {
+        for seg in &cord.segments {
+            add_bary_pair(seg.tri_a, seg.bary_a, seg.tri_b, seg.bary_b);
+        }
+    }
+    for rb in &prob.rod_bends {
+        add_clique(&rb.verts);
     }
     for row in &mut adj {
         row.sort_unstable();
@@ -486,6 +612,8 @@ impl Topology {
         let mut hinge_theta0 = Vec::new();
         let mut hinge_kb = Vec::new();
         let mut hinge_kappa_b = Vec::new();
+        let mut hinge_tris = Vec::new();
+        let mut hinge_creases = Vec::new();
         let mut vh_adj: Vec<Vec<u32>> = vec![Vec::new(); n];
 
         for (&(a, b), uses) in &edge_map {
@@ -577,16 +705,28 @@ impl Topology {
                 };
                 // Discrete hinge stiffness k_B = B * len0 / area_e (so energy = 0.5 * B * len0^2 / area_e * theta^2);
                 // hinge damping kappa_b is already in N*m*s/m (multiplied by len0 in the kernel).
-                let kb = b_val * l0 / area_e;
+                let mut kb = b_val * l0 / area_e;
+                let mut eff_theta0 = theta0;
+                let crease_rule = prob.creases.get(&(a, b)).copied();
+                if let Some(cr) = crease_rule
+                    && cr.ramp_start <= 0.0
+                    && cr.ramp_duration <= 0.0
+                {
+                    eff_theta0 = cr.rest_angle_rad;
+                    kb *= cr.stiffness_scale.max(0.0);
+                }
                 let kap = kap_val;
                 hinge_len0.push(l0.max(1e-6) as f32);
-                hinge_theta0.push(theta0 as f32);
+                hinge_theta0.push(eff_theta0 as f32);
                 hinge_kb.push(kb as f32);
                 hinge_kappa_b.push(kap as f32);
+                hinge_tris.push([t0, t1]);
+                hinge_creases.push(crease_rule);
             }
         }
 
-        // Constraint adjacency: kind 0 = spring, 1 = seam, 2 = compliant attachment.
+        // Constraint adjacency (3-bit kind packing: (kind << 29) | (slot << 26) | idx):
+        // kind 0 = spring, 1 = seam, 2 = compliant attachment, 3 = cord segment, 4 = rod bend.
         let mut vc_adj: Vec<Vec<u32>> = vec![Vec::new(); n];
         let mut excl_adj: Vec<Vec<u32>> = vec![Vec::new(); n];
         for &[ea, eb] in &edges {
@@ -607,7 +747,7 @@ impl Topology {
                 )));
             }
             vc_adj[a].push(si as u32);
-            vc_adj[b].push((1u32 << 27) | (si as u32));
+            vc_adj[b].push((1u32 << 26) | (si as u32));
             nbr_sets[a].insert(sp.b);
             nbr_sets[b].insert(sp.a);
             if a != b {
@@ -624,14 +764,16 @@ impl Topology {
                         "seam {si} vertices ({va}, {vb}) out of range ({n})"
                     )));
                 }
-                vc_adj[va].push((1u32 << 30) | ((c as u32) << 27) | (si as u32));
-                vc_adj[vb].push((1u32 << 30) | (((c + 3) as u32) << 27) | (si as u32));
+                vc_adj[va].push((1u32 << 29) | ((c as u32) << 26) | (si as u32));
+                vc_adj[vb].push((1u32 << 29) | (((c + 3) as u32) << 26) | (si as u32));
             }
             for &va in &sm.tri_a {
                 for &vb in &sm.tri_b {
                     if va != vb {
-                        explicit_excl[va as usize].insert(vb);
-                        explicit_excl[vb as usize].insert(va);
+                        if sm.exclude_self_contact {
+                            explicit_excl[va as usize].insert(vb);
+                            explicit_excl[vb as usize].insert(va);
+                        }
                         excl_adj[va as usize].push(vb);
                         excl_adj[vb as usize].push(va);
                         nbr_sets[va as usize].insert(vb);
@@ -647,7 +789,55 @@ impl Topology {
                     "compliant attachment {ai} vertex {v} >= {n}"
                 )));
             }
-            vc_adj[v].push((2u32 << 30) | (ai as u32));
+            vc_adj[v].push((2u32 << 29) | (ai as u32));
+        }
+        let mut cord_seg_idx = 0u32;
+        for (ci, cord) in prob.sliding_cords.iter().enumerate() {
+            for (si, seg) in cord.segments.iter().enumerate() {
+                for c in 0..3 {
+                    let va = seg.tri_a[c] as usize;
+                    let vb = seg.tri_b[c] as usize;
+                    if va >= n || vb >= n {
+                        return Err(NedoError::InvalidInput(format!(
+                            "sliding cord {ci} seg {si} vertices ({va}, {vb}) out of range ({n})"
+                        )));
+                    }
+                    vc_adj[va].push((3u32 << 29) | ((c as u32) << 26) | cord_seg_idx);
+                    vc_adj[vb].push((3u32 << 29) | (((c + 3) as u32) << 26) | cord_seg_idx);
+                }
+                for &va in &seg.tri_a {
+                    for &vb in &seg.tri_b {
+                        if va != vb {
+                            nbr_sets[va as usize].insert(vb);
+                            nbr_sets[vb as usize].insert(va);
+                        }
+                    }
+                }
+                cord_seg_idx += 1;
+            }
+        }
+        for (ri, rb) in prob.rod_bends.iter().enumerate() {
+            for (slot, &v_u32) in rb.verts.iter().enumerate() {
+                let v = v_u32 as usize;
+                if v >= n {
+                    return Err(NedoError::InvalidInput(format!(
+                        "rod bend {ri} vertex {v} >= {n}"
+                    )));
+                }
+                vc_adj[v].push((4u32 << 29) | ((slot as u32) << 26) | (ri as u32));
+            }
+            for a in 0..3 {
+                for b in (a + 1)..3 {
+                    let va = rb.verts[a];
+                    let vb = rb.verts[b];
+                    if va != vb {
+                        nbr_sets[va as usize].insert(vb);
+                        nbr_sets[vb as usize].insert(va);
+                        excl_adj[va as usize].push(vb);
+                        excl_adj[vb as usize].push(va);
+                    }
+                }
+            }
         }
 
         for row in &mut excl_adj {
@@ -695,14 +885,7 @@ impl Topology {
             .into_iter()
             .map(|s| s.into_iter().collect())
             .collect();
-        let (color_offsets, color_verts, vert_colors) = compute_vertex_coloring(
-            n,
-            &prob.tris,
-            &hinges,
-            &prob.tets,
-            &prob.springs,
-            &prob.seams,
-        );
+        let (color_offsets, color_verts, vert_colors) = compute_vertex_coloring(prob, &hinges);
 
         Ok(Topology {
             n_verts: n as u32,
@@ -712,6 +895,8 @@ impl Topology {
             hinge_theta0,
             hinge_kb,
             hinge_kappa_b,
+            hinge_tris,
+            hinge_creases,
             graph: Csr::from_adj(n, &graph_adj),
             vert_tris: Csr::from_adj(n, &vt_adj),
             vert_hinges: Csr::from_adj(n, &vh_adj),

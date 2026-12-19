@@ -199,6 +199,10 @@ struct PhysConfigGpu {
     off_vtet_items: u32,
     off_vc_off: u32,
     off_vc_items: u32,
+    n_cords: u32,
+    n_rods: u32,
+    _pad3: u32,
+    _pad4: u32,
 }
 
 #[repr(C)]
@@ -216,6 +220,7 @@ struct TriDataGpu {
 struct HingeDataGpu {
     idx: [u32; 4],
     params: [f32; 4],
+    crease: [f32; 4],
 }
 
 #[repr(C)]
@@ -258,6 +263,10 @@ struct ContactParamsGpu {
     off_col_cands: u32,
     off_vert_vt: u32,
     off_vert_ee: u32,
+    layer_clearance: f32,
+    al_gamma: f32,
+    al_fmax: f32,
+    polarity_k: f32,
 }
 
 #[repr(C)]
@@ -300,6 +309,83 @@ struct HashLayoutGpu {
     off_vt_hess: u32,
     off_col_params: u32,
     off_color_verts: u32,
+    off_al_seams: u32,
+    off_cord_segs: u32,
+    off_cords: u32,
+    off_cord_lens: u32,
+    off_rods: u32,
+    off_vert_layers: u32,
+    n_cords: u32,
+    n_rods: u32,
+}
+
+/// Coarse cost category for predictive wall-time budget guarding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NedoChunkKind {
+    Other,
+    Detect,
+    Colour,
+    SweepTail,
+}
+
+/// One GPU operation inside a resumable physics step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NedoOp {
+    BeginStep,
+    DetectAll,
+    DetectHashClearAndTris,
+    DetectTriSlice { slice_slot: u32, count: u32 },
+    DetectVtSlice { slice_slot: u32, count: u32 },
+    DetectEePrep,
+    DetectEeInsertSlice { slice_slot: u32, count: u32 },
+    DetectEeSlice { slice_slot: u32, count: u32 },
+    DetectPrepIndirect,
+    DetectBodySlice { slice_slot: u32, count: u32 },
+    PredictAndDat,
+    ResetRef,
+    ReduceCords,
+    ColourSweep { slice_slot: u32, count: u32, dat_apply: bool },
+    SweepTail { cheb_iter: u32 },
+    JacobiIter { cheb_iter: u32 },
+    FinishStep,
+}
+
+/// One resumable execution slice of a single physics step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NedoStepChunk {
+    pub ops: Vec<NedoOp>,
+    pub kind: NedoChunkKind,
+    /// Completed outer sweep index after this chunk runs (`0..=iterations`).
+    pub iterate_after: u32,
+    /// True when this chunk finishes one outer sweep.
+    pub sweep_completed: bool,
+    /// True only for the final chunk containing `NedoOp::FinishStep`.
+    pub finishes_step: bool,
+}
+
+const DETECT_SLICE_SIZE: u32 = 8192;
+const COLOUR_SLICE_SIZE: u32 = 16384;
+
+#[derive(Clone, Copy, Debug)]
+struct TriUpdateMeta {
+    idx: [u32; 4],
+    dm_inv: [f32; 4],
+    area: f32,
+    mat_idx: u32,
+    press_ramp: [f32; 3],
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HingeUpdateMeta {
+    idx: [u32; 4],
+    t0: u32,
+    t1: u32,
+    psi0: f64,
+    psi1: f64,
+    len0: f32,
+    area_e: f32,
+    theta0: f32,
+    crease: [f32; 4],
 }
 
 /// Output of a single network-only forward pass `(log_scale, directions, updates)`.
@@ -381,6 +467,10 @@ pub struct NedoSolver {
     pub n_col_verts: u32,
     pub n_col_tris: u32,
     pub n_attach: u32,
+    pub n_seams: u32,
+    pub n_cords: u32,
+    pub n_rods: u32,
+    pub has_al_seams: bool,
     pub has_constraints: bool,
     pub has_ramped_constraints: bool,
     pub max_ramp_end_s: f64,
@@ -400,6 +490,9 @@ pub struct NedoSolver {
     col_pad: f32,
     col_items_cap: u32,
     attach_verts: Vec<u32>,
+    materials_cpu: Vec<crate::mesh::ClothMaterial>,
+    tri_meta: Vec<TriUpdateMeta>,
+    hinge_meta: Vec<HingeUpdateMeta>,
 
     pub pos_buf: wgpu::Buffer,
     pub state_buf: wgpu::Buffer,
@@ -429,6 +522,7 @@ pub struct NedoSolver {
     pl_propose_raw: wgpu::ComputePipeline,
     pl_accept: wgpu::ComputePipeline,
     pl_finish_vel: wgpu::ComputePipeline,
+    pl_update_inv_mass: wgpu::ComputePipeline,
 
     // Chebyshev semi-iterative acceleration
     cheb_slots: u32,
@@ -440,6 +534,9 @@ pub struct NedoSolver {
     // Collision + DAT pipelines
     bg_col: wgpu::BindGroup,
     pl_eval_cons: wgpu::ComputePipeline,
+    pl_prep_al_normals: wgpu::ComputePipeline,
+    pl_update_al_seams: wgpu::ComputePipeline,
+    pl_reduce_cords: wgpu::ComputePipeline,
     pl_hash_clear: wgpu::ComputePipeline,
     pl_hash_clear_counts: wgpu::ComputePipeline,
     pl_hash_insert: wgpu::ComputePipeline,
@@ -456,17 +553,23 @@ pub struct NedoSolver {
     pl_dat_col: wgpu::ComputePipeline,
     pl_dat_apply: wgpu::ComputePipeline,
 
-    // Vertex-colored Gauss-Seidel pipelines
+    // Vertex-colored Gauss-Seidel & sliced detection pipelines
     color_ranges: Vec<(u32, u32)>,
+    color_sub_slices: Vec<Vec<(u32, u32)>>,
     color_stride: u32,
     _color_slice_buf: wgpu::Buffer,
     bg_color_slice: wgpu::BindGroup,
+    _detect_slice_buf: wgpu::Buffer,
+    bg_detect_slice: wgpu::BindGroup,
+    detect_slice_stride: u32,
     bg_solve_color: wgpu::BindGroup,
     pl_solve_color: wgpu::ComputePipeline,
     indirect_buf: wgpu::Buffer,
     _icfg_buf: wgpu::Buffer,
     bg_indirect: wgpu::BindGroup,
     pl_prep_indirect: wgpu::ComputePipeline,
+    tris_buf: wgpu::Buffer,
+    hinges_buf: wgpu::Buffer,
 }
 
 impl NedoSolver {
@@ -529,6 +632,8 @@ impl NedoSolver {
         // Build cloth TriDataGpu + cloth_tris
         let mut tris_gpu = Vec::with_capacity(prob.tris.len().max(1));
         let mut cloth_tri_idx = Vec::with_capacity(prob.tris.len().max(1));
+        let mut tri_meta = Vec::with_capacity(prob.tris.len());
+        let mut tri_areas = Vec::with_capacity(prob.tris.len());
         for (ti, tri) in prob.tris.iter().enumerate() {
             let [i0, i1, i2] = *tri;
             cloth_tri_idx.push([i0, i1, i2, 0]);
@@ -596,6 +701,14 @@ impl NedoSolver {
                 .unwrap_or_else(|| crate::mesh::ClothMaterial::isotropic(25.0, 15.0, 5e-4, 0.2));
             let press = prob.pressure.get(ti).copied().unwrap_or(0.0) as f32;
             let pramp = prob.pressure_ramp.get(ti).copied().unwrap_or([-1.0, 0.0]);
+            tri_areas.push(area);
+            tri_meta.push(TriUpdateMeta {
+                idx: [i0, i1, i2, 0],
+                dm_inv,
+                area,
+                mat_idx: mi,
+                press_ramp: [press, pramp[0] as f32, pramp[1] as f32],
+            });
             tris_gpu.push(TriDataGpu {
                 idx: [i0, i1, i2, 0],
                 dm_inv,
@@ -611,7 +724,7 @@ impl NedoSolver {
                     mat.buckling_warp as f32,
                     mat.buckling_weft as f32,
                 ],
-                press_ramp: [press, pramp[0] as f32, pramp[1] as f32, 0.0],
+                press_ramp: [press, pramp[0] as f32, pramp[1] as f32, mat.density as f32],
             });
         }
         if tris_gpu.is_empty() {
@@ -627,15 +740,53 @@ impl NedoSolver {
 
         // Build HingeDataGpu
         let mut hinges_gpu = Vec::with_capacity(topo.hinges.len().max(1));
+        let mut hinge_meta = Vec::with_capacity(topo.hinges.len());
         for hi in 0..topo.hinges.len() {
+            let h = topo.hinges[hi];
+            let [t0, t1] = topo.hinge_tris[hi];
+            let (p, q) = (h[2] as usize, h[3] as usize);
+            let edge_psi = |ti: u32| -> f64 {
+                if prob.uv.len() == n as usize {
+                    let warp = prob.tri_warp.get(ti as usize).copied().unwrap_or(0.0);
+                    let du = prob.uv[q][0] - prob.uv[p][0];
+                    let dv = prob.uv[q][1] - prob.uv[p][1];
+                    dv.atan2(du) - warp + std::f64::consts::FRAC_PI_2
+                } else {
+                    0.0
+                }
+            };
+            let area_e = (tri_areas.get(t0 as usize).copied().unwrap_or(0.0)
+                + tri_areas.get(t1 as usize).copied().unwrap_or(0.0))
+            .max(1e-12);
+            let crease = match topo.hinge_creases[hi] {
+                Some(cr) => [
+                    cr.stiffness_scale as f32,
+                    cr.ramp_start as f32,
+                    cr.ramp_duration as f32,
+                    cr.rest_angle_rad as f32,
+                ],
+                None => [1.0, -1.0, 0.0, 0.0],
+            };
+            hinge_meta.push(HingeUpdateMeta {
+                idx: h,
+                t0,
+                t1,
+                psi0: edge_psi(t0),
+                psi1: edge_psi(t1),
+                len0: topo.hinge_len0[hi],
+                area_e,
+                theta0: topo.hinge_theta0[hi],
+                crease,
+            });
             hinges_gpu.push(HingeDataGpu {
-                idx: topo.hinges[hi],
+                idx: h,
                 params: [
                     topo.hinge_theta0[hi],
                     topo.hinge_len0[hi],
                     topo.hinge_kb[hi],
                     topo.hinge_kappa_b[hi],
                 ],
+                crease,
             });
         }
         if hinges_gpu.is_empty() {
@@ -707,6 +858,15 @@ impl NedoSolver {
         topo_blob.extend_from_slice(&topo.seam_excl.items);
         let off_color_verts = topo_blob.len() as u32;
         topo_blob.extend_from_slice(&topo.color_verts);
+        let off_vert_layers = if prob.vert_layers.len() == n as usize {
+            let off = topo_blob.len() as u32;
+            for &l in &prob.vert_layers {
+                topo_blob.push(l as u32);
+            }
+            off
+        } else {
+            u32::MAX
+        };
         if topo_blob.is_empty() {
             topo_blob.push(0);
         }
@@ -805,7 +965,8 @@ impl NedoSolver {
             (0.05, None)
         };
 
-        // Pack constraints buffer: springs (2 vec4s), seams (5 vec4s), compliant attachments (2 vec4s)
+        // Pack constraints buffer: springs (2 vec4s), seams (5 vec4s), compliant attachments (2 vec4s),
+        // cord segments (4 vec4s), cords (2 vec4s), rod bends (2 vec4s).
         let mut cons_data: Vec<[f32; 4]> = Vec::new();
         for sp in &prob.springs {
             cons_data.push([
@@ -814,10 +975,23 @@ impl NedoSolver {
                 sp.rest_len as f32,
                 sp.stiffness as f32,
             ]);
-            cons_data.push([sp.damping as f32, 0.0, 0.0, 0.0]);
+            cons_data.push([
+                sp.damping as f32,
+                f32::from_bits(sp.response as u32),
+                sp.ramp_start as f32,
+                sp.ramp_duration as f32,
+            ]);
         }
         let off_seams = cons_data.len() as u32;
+        let mut has_al_seams = false;
+        let mut has_normal_offset_seams = false;
         for sm in &prob.seams {
+            if sm.al_enabled {
+                has_al_seams = true;
+            }
+            if sm.normal_offset_m != 0.0 {
+                has_normal_offset_seams = true;
+            }
             cons_data.push([
                 f32::from_bits(sm.tri_a[0]),
                 f32::from_bits(sm.tri_a[1]),
@@ -842,7 +1016,12 @@ impl NedoSolver {
                 sm.bary_b[2] as f32,
                 sm.ramp_start as f32,
             ]);
-            cons_data.push([sm.ramp_duration as f32, 0.0, 0.0, 0.0]);
+            cons_data.push([
+                sm.ramp_duration as f32,
+                sm.normal_offset_m as f32,
+                f32::from_bits(sm.response as u32),
+                f32::from_bits(u32::from(sm.al_enabled)),
+            ]);
         }
         let off_attach = cons_data.len() as u32;
         let mut attach_verts = Vec::with_capacity(prob.compliant_attachments.len());
@@ -867,7 +1046,72 @@ impl NedoSolver {
                 rel_s,
             ]);
         }
+        let off_cord_segs = cons_data.len() as u32;
+        let mut cord_ranges: Vec<(u32, u32)> = Vec::with_capacity(prob.sliding_cords.len());
+        let mut seg_cursor = 0u32;
+        for (ci, cord) in prob.sliding_cords.iter().enumerate() {
+            let start = seg_cursor;
+            for seg in &cord.segments {
+                cons_data.push([
+                    f32::from_bits(seg.tri_a[0]),
+                    f32::from_bits(seg.tri_a[1]),
+                    f32::from_bits(seg.tri_a[2]),
+                    f32::from_bits(seg.tri_b[0]),
+                ]);
+                cons_data.push([
+                    f32::from_bits(seg.tri_b[1]),
+                    f32::from_bits(seg.tri_b[2]),
+                    f32::from_bits(ci as u32),
+                    0.0,
+                ]);
+                cons_data.push([
+                    seg.bary_a[0] as f32,
+                    seg.bary_a[1] as f32,
+                    seg.bary_a[2] as f32,
+                    0.0,
+                ]);
+                cons_data.push([
+                    seg.bary_b[0] as f32,
+                    seg.bary_b[1] as f32,
+                    seg.bary_b[2] as f32,
+                    0.0,
+                ]);
+                seg_cursor += 1;
+            }
+            cord_ranges.push((start, cord.segments.len() as u32));
+        }
+        let off_cords = cons_data.len() as u32;
+        for (ci, cord) in prob.sliding_cords.iter().enumerate() {
+            let (seg_start, seg_count) = cord_ranges[ci];
+            let k_cord = cord.axial_modulus_n / cord.rest_total_length_m.max(1e-3);
+            let max_seg = cord.max_segment_length_m.unwrap_or(-1.0);
+            cons_data.push([
+                f32::from_bits(seg_start),
+                f32::from_bits(seg_count),
+                cord.initial_total_length_m as f32,
+                cord.rest_total_length_m as f32,
+            ]);
+            cons_data.push([
+                k_cord as f32,
+                max_seg as f32,
+                cord.ramp_start as f32,
+                cord.ramp_duration as f32,
+            ]);
+        }
+        let off_rods = cons_data.len() as u32;
+        for rb in &prob.rod_bends {
+            cons_data.push([
+                f32::from_bits(rb.verts[0]),
+                f32::from_bits(rb.verts[1]),
+                f32::from_bits(rb.verts[2]),
+                rb.l_bar,
+            ]);
+            cons_data.push([rb.ei, rb.phi0, rb.ramp[0], rb.ramp[1]]);
+        }
         let n_attach = prob.compliant_attachments.len() as u32;
+        let n_seams = prob.seams.len() as u32;
+        let n_cords = prob.sliding_cords.len() as u32;
+        let n_rods = prob.rod_bends.len() as u32;
         if cons_data.is_empty() {
             cons_data.push([0.0; 4]);
         }
@@ -914,11 +1158,19 @@ impl NedoSolver {
             after_vt
         };
         let off_col_cands = if use_col_cands { after_ee } else { 0 };
-        let hash_total_u32 = if off_col_cands != 0 {
+        let hash_after_cands = if off_col_cands != 0 {
             after_ee + n_safe * 13
         } else {
             after_ee
         };
+        let off_al_seams = hash_after_cands;
+        let after_al = if has_al_seams || has_normal_offset_seams {
+            off_al_seams + n_seams * 8
+        } else {
+            off_al_seams
+        };
+        let off_cord_lens = after_al;
+        let hash_total_u32 = off_cord_lens + n_cords;
         let col_bucket_cap = col_items_cap;
 
         let hlay_gpu = HashLayoutGpu {
@@ -946,6 +1198,14 @@ impl NedoSolver {
             off_vt_hess,
             off_col_params,
             off_color_verts,
+            off_al_seams,
+            off_cord_segs,
+            off_cords,
+            off_cord_lens,
+            off_rods,
+            off_vert_layers,
+            n_cords,
+            n_rods,
         };
 
         let vel_damp = if cfg.damping_rate > 0.0 {
@@ -986,16 +1246,32 @@ impl NedoSolver {
             off_vtet_items,
             off_vc_off,
             off_vc_items,
+            n_cords,
+            n_rods,
+            _pad3: 0,
+            _pad4: 0,
         };
 
-        let cell_size = cfg.query_radius.max(0.015) as f32;
+        let max_layer_diff = if prob.vert_layers.len() == n as usize {
+            let min_l = prob.vert_layers.iter().copied().min().unwrap_or(0);
+            let max_l = prob.vert_layers.iter().copied().max().unwrap_or(0);
+            (max_l - min_l).min(16)
+        } else {
+            0
+        };
+        let eff_query_radius = cfg.query_radius.max(
+            2.0 * cfg.cloth_contact_radius
+                + max_layer_diff as f64 * cfg.layer_clearance
+                + 0.001,
+        );
+        let cell_size = eff_query_radius.max(0.015) as f32;
         let mut iso_bound = if cfg.self_contact {
-            0.5 * cfg.dat_gamma * cfg.query_radius
+            0.5 * cfg.dat_gamma * eff_query_radius
         } else {
             f64::MAX
         };
         if !prob.colliders.is_empty() {
-            let r_gap = (cfg.query_radius - 2.0 * cfg.cloth_contact_radius).max(0.0);
+            let r_gap = (eff_query_radius - 2.0 * cfg.cloth_contact_radius).max(0.0);
             for col in &prob.colliders {
                 iso_bound = iso_bound.min(cfg.dat_gamma * (col.radius + r_gap));
             }
@@ -1016,7 +1292,7 @@ impl NedoSolver {
             hash_mask: HASH_SIZE - 1,
             bucket_cap: BUCKET_CAP,
             inv_cell: 1.0 / cell_size,
-            query_radius: cfg.query_radius as f32,
+            query_radius: eff_query_radius as f32,
             cloth_radius: cfg.cloth_contact_radius as f32,
             cloth_k: cfg.cloth_contact_stiffness as f32,
             cloth_mu: cfg.cloth_friction as f32,
@@ -1035,6 +1311,10 @@ impl NedoSolver {
             off_col_cands,
             off_vert_vt,
             off_vert_ee,
+            layer_clearance: cfg.layer_clearance as f32,
+            al_gamma: cfg.al_gamma as f32,
+            al_fmax: cfg.al_fmax as f32,
+            polarity_k: cfg.layer_polarity_k as f32,
         };
 
         let dev = &gpu.device;
@@ -1291,6 +1571,7 @@ impl NedoSolver {
         let pl_propose_raw = mk_pl("propose_raw", &pl_lay_phys, &phys_mod, "propose_raw");
         let pl_accept = mk_pl("accept_step", &pl_lay_phys, &phys_mod, "accept_step");
         let pl_finish_vel = mk_pl("finish_velocity", &pl_lay_phys, &phys_mod, "finish_velocity");
+        let pl_update_inv_mass = mk_pl("update_inv_mass", &pl_lay_phys, &phys_mod, "update_inv_mass");
 
         // Collision + DAT bind group & pipelines (8 storage buffers <= WebGPU baseline)
         let bgl_col = mk_bgl(
@@ -1308,9 +1589,27 @@ impl NedoSolver {
                 ro_ent(9),
             ],
         );
+        let bgl_color_slice = mk_bgl(
+            "bgl-color-slice",
+            &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: std::num::NonZeroU64::new(16),
+                },
+                count: None,
+            }],
+        );
         let pl_lay_col = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pl-col"),
             bind_group_layouts: &[Some(&bgl_col)],
+            immediate_size: 0,
+        });
+        let pl_lay_col_slice = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pl-col-slice"),
+            bind_group_layouts: &[Some(&bgl_col), Some(&bgl_color_slice)],
             immediate_size: 0,
         });
         let bg_col = dev.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1330,47 +1629,62 @@ impl NedoSolver {
             ],
         });
         let pl_eval_cons = mk_pl("eval_constraints_grad", &pl_lay_col, &col_mod, "eval_constraints_grad");
+        let pl_prep_al_normals = mk_pl("prep_al_normals", &pl_lay_col, &col_mod, "prep_al_normals");
+        let pl_update_al_seams = mk_pl("update_al_seams", &pl_lay_col, &col_mod, "update_al_seams");
+        let pl_reduce_cords = mk_pl("reduce_cord_lengths", &pl_lay_col, &col_mod, "reduce_cord_lengths");
         let pl_hash_clear = mk_pl("hash_clear", &pl_lay_col, &col_mod, "hash_clear");
         let pl_hash_clear_counts = mk_pl("hash_clear_counts", &pl_lay_col, &col_mod, "hash_clear_counts");
-        let pl_hash_insert = mk_pl("hash_insert_cloth_tris", &pl_lay_col, &col_mod, "hash_insert_cloth_tris");
-        let pl_detect_vt = mk_pl("detect_vt_pairs", &pl_lay_col, &col_mod, "detect_vt_pairs");
-        let pl_hash_insert_edges = mk_pl("hash_insert_cloth_edges", &pl_lay_col, &col_mod, "hash_insert_cloth_edges");
-        let pl_detect_ee = mk_pl("detect_ee_pairs", &pl_lay_col, &col_mod, "detect_ee_pairs");
+        let pl_hash_insert = mk_pl("hash_insert_cloth_tris", &pl_lay_col_slice, &col_mod, "hash_insert_cloth_tris");
+        let pl_detect_vt = mk_pl("detect_vt_pairs", &pl_lay_col_slice, &col_mod, "detect_vt_pairs");
+        let pl_hash_insert_edges = mk_pl("hash_insert_cloth_edges", &pl_lay_col_slice, &col_mod, "hash_insert_cloth_edges");
+        let pl_detect_ee = mk_pl("detect_ee_pairs", &pl_lay_col_slice, &col_mod, "detect_ee_pairs");
         let pl_vt_contact = mk_pl("eval_vt_contact_grad", &pl_lay_col, &col_mod, "eval_vt_contact_grad");
         let pl_ee_contact = mk_pl("eval_ee_contact_grad", &pl_lay_col, &col_mod, "eval_ee_contact_grad");
         let pl_vt_apply = mk_pl("apply_vt_contact_grad", &pl_lay_col, &col_mod, "apply_vt_contact_grad");
         let pl_body_contact = mk_pl("eval_body_contact_grad", &pl_lay_col, &col_mod, "eval_body_contact_grad");
-        let pl_detect_body = mk_pl("detect_body_cands", &pl_lay_col, &col_mod, "detect_body_cands");
+        let pl_detect_body = mk_pl("detect_body_cands", &pl_lay_col_slice, &col_mod, "detect_body_cands");
         let pl_dat_vt = mk_pl("dat_vt_pass", &pl_lay_col, &col_mod, "dat_vt_pass");
         let pl_dat_ee = mk_pl("dat_ee_pass", &pl_lay_col, &col_mod, "dat_ee_pass");
         let pl_dat_col = mk_pl("dat_col_pass", &pl_lay_col, &col_mod, "dat_col_pass");
         let pl_dat_apply = mk_pl("dat_apply", &pl_lay_col, &col_mod, "dat_apply");
 
         let color_stride = dev.limits().min_uniform_buffer_offset_alignment.max(256);
-        let mut color_table = vec![0u8; color_ranges.len().max(1) * color_stride as usize];
+        let mut color_entries: Vec<[u32; 4]> = Vec::new();
         for (ci, &(c_off, c_len)) in color_ranges.iter().enumerate() {
-            let off = ci * color_stride as usize;
-            let words = [c_off, c_len, ci as u32, 0u32];
-            color_table[off..off + 16].copy_from_slice(bytemuck::bytes_of(&words));
+            color_entries.push([c_off, c_len, ci as u32, 0u32]);
+        }
+        let mut color_sub_slices: Vec<Vec<(u32, u32)>> = Vec::with_capacity(color_ranges.len());
+        for (ci, &(c_off, c_len)) in color_ranges.iter().enumerate() {
+            if c_len == 0 {
+                color_sub_slices.push(Vec::new());
+            } else if c_len <= COLOUR_SLICE_SIZE {
+                color_sub_slices.push(vec![(ci as u32, c_len)]);
+            } else {
+                let mut subs = Vec::new();
+                let mut pos_s = 0u32;
+                while pos_s < c_len {
+                    let sub_len = (c_len - pos_s).min(COLOUR_SLICE_SIZE);
+                    let slot_idx = color_entries.len() as u32;
+                    color_entries.push([c_off + pos_s, sub_len, ci as u32, 0u32]);
+                    subs.push((slot_idx, sub_len));
+                    pos_s += sub_len;
+                }
+                color_sub_slices.push(subs);
+            }
+        }
+        if color_entries.is_empty() {
+            color_entries.push([0; 4]);
+        }
+        let mut color_table = vec![0u8; color_entries.len() * color_stride as usize];
+        for (si, words) in color_entries.iter().enumerate() {
+            let off = si * color_stride as usize;
+            color_table[off..off + 16].copy_from_slice(bytemuck::bytes_of(words));
         }
         let color_slice_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("nedo-color-slice"),
             contents: &color_table,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let bgl_color_slice = mk_bgl(
-            "bgl-color-slice",
-            &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: true,
-                    min_binding_size: std::num::NonZeroU64::new(16),
-                },
-                count: None,
-            }],
-        );
         let bg_color_slice = dev.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("bg-color-slice"),
             layout: &bgl_color_slice,
@@ -1378,6 +1692,35 @@ impl NedoSolver {
                 binding: 0,
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                     buffer: &color_slice_buf,
+                    offset: 0,
+                    size: std::num::NonZeroU64::new(16),
+                }),
+            }],
+        });
+
+        let detect_slice_stride = color_stride;
+        let max_detect_items = n.max(prob.tris.len() as u32).max(n_edges);
+        let n_detect_slices = max_detect_items.div_ceil(DETECT_SLICE_SIZE).max(1);
+        let mut detect_table = vec![0u8; (1 + n_detect_slices as usize) * detect_slice_stride as usize];
+        // Slot 0 = full range
+        detect_table[0..16].copy_from_slice(bytemuck::bytes_of(&[0u32, u32::MAX, 0u32, 0u32]));
+        for k in 0..n_detect_slices {
+            let off = (1 + k as usize) * detect_slice_stride as usize;
+            let words = [k * DETECT_SLICE_SIZE, DETECT_SLICE_SIZE, 0u32, 0u32];
+            detect_table[off..off + 16].copy_from_slice(bytemuck::bytes_of(&words));
+        }
+        let detect_slice_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("nedo-detect-slice"),
+            contents: &detect_table,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let bg_detect_slice = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg-detect-slice"),
+            layout: &bgl_color_slice,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &detect_slice_buf,
                     offset: 0,
                     size: std::num::NonZeroU64::new(16),
                 }),
@@ -1544,11 +1887,17 @@ impl NedoSolver {
 
         let has_constraints = !prob.springs.is_empty()
             || !prob.seams.is_empty()
-            || !prob.compliant_attachments.is_empty();
+            || !prob.compliant_attachments.is_empty()
+            || !prob.sliding_cords.is_empty()
+            || !prob.rod_bends.is_empty();
         let has_ramped_constraints = prob
-            .seams
+            .springs
             .iter()
             .any(|s| s.ramp_duration > 0.0 || s.ramp_start > 0.0)
+            || prob
+                .seams
+                .iter()
+                .any(|s| s.ramp_duration > 0.0 || s.ramp_start > 0.0)
             || prob
                 .compliant_attachments
                 .iter()
@@ -1560,11 +1909,24 @@ impl NedoSolver {
             || prob
                 .pressure_ramp
                 .iter()
-                .any(|r| r[1] > 0.0 || r[0] > 0.0);
+                .any(|r| r[1] > 0.0 || r[0] > 0.0)
+            || prob
+                .creases
+                .values()
+                .any(|c| c.ramp_duration > 0.0 || c.ramp_start > 0.0)
+            || prob
+                .sliding_cords
+                .iter()
+                .any(|c| c.ramp_duration > 0.0 || c.ramp_start > 0.0)
+            || prob
+                .rod_bends
+                .iter()
+                .any(|r| r.ramp[1] > 0.0 || r.ramp[0] > 0.0);
         let max_ramp_end_s = prob
-            .seams
+            .springs
             .iter()
             .map(|s| s.ramp_start + s.ramp_duration)
+            .chain(prob.seams.iter().map(|s| s.ramp_start + s.ramp_duration))
             .chain(
                 prob.compliant_attachments
                     .iter()
@@ -1577,6 +1939,21 @@ impl NedoSolver {
                     .filter(|r| r.is_finite() && *r >= 0.0),
             )
             .chain(prob.pressure_ramp.iter().map(|r| (r[0] + r[1]).max(0.0)))
+            .chain(
+                prob.creases
+                    .values()
+                    .map(|c| c.ramp_start + c.ramp_duration),
+            )
+            .chain(
+                prob.sliding_cords
+                    .iter()
+                    .map(|c| c.ramp_start + c.ramp_duration),
+            )
+            .chain(
+                prob.rod_bends
+                    .iter()
+                    .map(|r| (r.ramp[0] + r.ramp[1]).max(0.0) as f64),
+            )
             .fold(0.0f64, f64::max);
 
         let solver = Self {
@@ -1588,6 +1965,10 @@ impl NedoSolver {
             n_col_verts,
             n_col_tris,
             n_attach,
+            n_seams,
+            n_cords,
+            n_rods,
+            has_al_seams: has_al_seams || has_normal_offset_seams,
             has_constraints,
             has_ramped_constraints,
             max_ramp_end_s,
@@ -1606,6 +1987,9 @@ impl NedoSolver {
             col_pad,
             col_items_cap,
             attach_verts,
+            materials_cpu: prob.materials.clone(),
+            tri_meta,
+            hinge_meta,
             pos_buf,
             state_buf,
             vecs_buf,
@@ -1630,6 +2014,7 @@ impl NedoSolver {
             pl_propose_raw,
             pl_accept,
             pl_finish_vel,
+            pl_update_inv_mass,
             cheb_slots,
             cheb_stride,
             _cheb_buf,
@@ -1637,6 +2022,9 @@ impl NedoSolver {
             pl_cheb,
             bg_col,
             pl_eval_cons,
+            pl_prep_al_normals,
+            pl_update_al_seams,
+            pl_reduce_cords,
             pl_hash_clear,
             pl_hash_clear_counts,
             pl_hash_insert,
@@ -1653,15 +2041,21 @@ impl NedoSolver {
             pl_dat_col,
             pl_dat_apply,
             color_ranges,
+            color_sub_slices,
             color_stride,
             _color_slice_buf: color_slice_buf,
             bg_color_slice,
+            _detect_slice_buf: detect_slice_buf,
+            bg_detect_slice,
+            detect_slice_stride,
             bg_solve_color,
             pl_solve_color,
             indirect_buf,
             _icfg_buf: icfg_buf,
             bg_indirect,
             pl_prep_indirect,
+            tris_buf,
+            hinges_buf,
         };
         if let Some((offsets, items)) = init_col_csr {
             solver.gpu.queue.write_buffer(
@@ -1805,6 +2199,123 @@ impl NedoSolver {
         Ok(())
     }
 
+    /// Live-updates cloth material tables on GPU (`LiveMaterialUpdate`).
+    pub fn update_materials(&mut self, materials: &[crate::mesh::ClothMaterial]) -> Result<(), NedoError> {
+        let mut density_changed = false;
+        let mut max_fric = 0.0f64;
+        for (mi, new_m) in materials.iter().enumerate() {
+            max_fric = max_fric.max(new_m.friction);
+            if let Some(old_m) = self.materials_cpu.get(mi)
+                && (old_m.density - new_m.density).abs() > 1e-12
+            {
+                density_changed = true;
+            }
+        }
+        self.materials_cpu = materials.to_vec();
+
+        if !self.tri_meta.is_empty() {
+            let mut tris_gpu = Vec::with_capacity(self.tri_meta.len());
+            for tm in &self.tri_meta {
+                let mat = materials
+                    .get(tm.mat_idx as usize)
+                    .copied()
+                    .unwrap_or_else(|| crate::mesh::ClothMaterial::isotropic(25.0, 15.0, 5e-4, 0.2));
+                tris_gpu.push(TriDataGpu {
+                    idx: tm.idx,
+                    dm_inv: tm.dm_inv,
+                    c2d: [
+                        mat.c11 as f32,
+                        mat.c22 as f32,
+                        mat.c12 as f32,
+                        mat.c66 as f32,
+                    ],
+                    params: [
+                        tm.area,
+                        mat.kappa as f32,
+                        mat.buckling_warp as f32,
+                        mat.buckling_weft as f32,
+                    ],
+                    press_ramp: [
+                        tm.press_ramp[0],
+                        tm.press_ramp[1],
+                        tm.press_ramp[2],
+                        mat.density as f32,
+                    ],
+                });
+            }
+            self.gpu
+                .queue
+                .write_buffer(&self.tris_buf, 0, bytemuck::cast_slice(&tris_gpu));
+        }
+
+        if !self.hinge_meta.is_empty() {
+            let dir_bend = |m: &crate::mesh::ClothMaterial, psi: f64| -> f64 {
+                let a = (m.bend_warp + m.bend_weft + 2.0 * m.bend_bias) * 0.25;
+                let b = (m.bend_warp - m.bend_weft) * 0.5;
+                let c = (m.bend_warp + m.bend_weft - 2.0 * m.bend_bias) * 0.25;
+                (a + b * (2.0 * psi).cos() + c * (4.0 * psi).cos()).max(0.0)
+            };
+            let mut hinges_gpu = Vec::with_capacity(self.hinge_meta.len());
+            for hm in &self.hinge_meta {
+                let m0 = self
+                    .tri_meta
+                    .get(hm.t0 as usize)
+                    .and_then(|tm| materials.get(tm.mat_idx as usize));
+                let m1 = self
+                    .tri_meta
+                    .get(hm.t1 as usize)
+                    .and_then(|tm| materials.get(tm.mat_idx as usize));
+                let (b_val, kap_val) = match (m0, m1) {
+                    (Some(a), Some(b)) => {
+                        let b0 = dir_bend(a, hm.psi0);
+                        let b1 = dir_bend(b, hm.psi1);
+                        use crate::mesh::RestAngle;
+                        match (a.rest_angle, b.rest_angle) {
+                            (RestAngle::Flat, RestAngle::FromPositions) => (b0, a.kappa_bend),
+                            (RestAngle::FromPositions, RestAngle::Flat) => (b1, b.kappa_bend),
+                            _ => (0.5 * (b0 + b1), 0.5 * (a.kappa_bend + b.kappa_bend)),
+                        }
+                    }
+                    (Some(a), None) => (dir_bend(a, hm.psi0), a.kappa_bend),
+                    (None, Some(b)) => (dir_bend(b, hm.psi1), b.kappa_bend),
+                    (None, None) => (0.0, 0.0),
+                };
+                let mut kb = (b_val * hm.len0 as f64 / hm.area_e as f64) as f32;
+                if hm.crease[1] <= 0.0 && hm.crease[2] <= 0.0 && hm.crease[1] >= 0.0 {
+                    kb *= hm.crease[0].max(0.0);
+                }
+                hinges_gpu.push(HingeDataGpu {
+                    idx: hm.idx,
+                    params: [hm.theta0, hm.len0, kb, kap_val as f32],
+                    crease: hm.crease,
+                });
+            }
+            self.gpu
+                .queue
+                .write_buffer(&self.hinges_buf, 0, bytemuck::cast_slice(&hinges_gpu));
+        }
+
+        if (self.ccfg_gpu.cloth_mu - max_fric as f32).abs() > 1e-6 {
+            self.ccfg_gpu.cloth_mu = max_fric as f32;
+            self.gpu
+                .queue
+                .write_buffer(&self.ccfg_buf, 0, bytemuck::bytes_of(&self.ccfg_gpu));
+        }
+
+        if density_changed && !self.tri_meta.is_empty() {
+            let (vx, vy) = dispatch_2d(self.n_verts.div_ceil(64));
+            let mut enc = self.gpu.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_bind_group(0, &self.bg_phys, &[]);
+                pass.set_pipeline(&self.pl_update_inv_mass);
+                pass.dispatch_workgroups(vx, vy, 1);
+            }
+            self.gpu.queue.submit([enc.finish()]);
+        }
+        Ok(())
+    }
+
     fn record_detect(&self, pass: &mut wgpu::ComputePass<'_>) {
         let (hx, hy) = dispatch_2d(HASH_SIZE.max(self.n_verts).div_ceil(64));
         pass.set_bind_group(0, &self.bg_col, &[]);
@@ -1813,6 +2324,7 @@ impl NedoSolver {
 
         if self.cfg.self_contact && self.n_tris > 0 {
             let (tx, ty) = dispatch_2d(self.n_tris.div_ceil(64));
+            pass.set_bind_group(1, &self.bg_detect_slice, &[0]);
             pass.set_pipeline(&self.pl_hash_insert);
             pass.dispatch_workgroups(tx, ty, 1);
 
@@ -1826,6 +2338,7 @@ impl NedoSolver {
                 pass.dispatch_workgroups(cx, cy, 1);
 
                 let (ex, ey) = dispatch_2d(self.n_edges.div_ceil(64));
+                pass.set_bind_group(1, &self.bg_detect_slice, &[0]);
                 pass.set_pipeline(&self.pl_hash_insert_edges);
                 pass.dispatch_workgroups(ex, ey, 1);
                 pass.set_pipeline(&self.pl_detect_ee);
@@ -1838,6 +2351,7 @@ impl NedoSolver {
         if self.ccfg_gpu.off_col_cands != 0 {
             let (vx, vy) = dispatch_2d(self.n_verts.div_ceil(64));
             pass.set_bind_group(0, &self.bg_col, &[]);
+            pass.set_bind_group(1, &self.bg_detect_slice, &[0]);
             pass.set_pipeline(&self.pl_detect_body);
             pass.dispatch_workgroups(vx, vy, 1);
         }
@@ -1849,6 +2363,10 @@ impl NedoSolver {
             return;
         }
         pass.set_bind_group(0, &self.bg_col, &[]);
+        if self.n_cords > 0 {
+            pass.set_pipeline(&self.pl_reduce_cords);
+            pass.dispatch_workgroups(self.n_cords, 1, 1);
+        }
         if self.has_constraints {
             pass.set_pipeline(&self.pl_eval_cons);
             pass.dispatch_workgroups(vx, vy, 1);
@@ -1998,6 +2516,13 @@ impl NedoSolver {
                 pass.set_pipeline(&self.pl_begin);
                 pass.dispatch_workgroups(vx, vy, 1);
 
+                if self.has_al_seams && self.n_seams > 0 {
+                    let (sx, sy) = dispatch_2d(self.n_seams.div_ceil(64));
+                    pass.set_bind_group(0, &self.bg_col, &[]);
+                    pass.set_pipeline(&self.pl_prep_al_normals);
+                    pass.dispatch_workgroups(sx, sy, 1);
+                }
+
                 if has_contact {
                     self.record_detect(&mut pass);
                 }
@@ -2022,6 +2547,11 @@ impl NedoSolver {
                     }
 
                     if self.cfg.colored_gauss_seidel {
+                        if self.n_cords > 0 {
+                            pass.set_bind_group(0, &self.bg_col, &[]);
+                            pass.set_pipeline(&self.pl_reduce_cords);
+                            pass.dispatch_workgroups(self.n_cords, 1, 1);
+                        }
                         for (ci, &(_, c_len)) in self.color_ranges.iter().enumerate() {
                             if c_len == 0 {
                                 continue;
@@ -2107,6 +2637,15 @@ impl NedoSolver {
 
                 self.step_count += 1;
                 self.time_s += self.cfg.dt;
+                if self.has_al_seams
+                    && self.n_seams > 0
+                    && self.step_count.is_multiple_of(self.cfg.al_update_interval.max(1) as u64)
+                {
+                    let (sx, sy) = dispatch_2d(self.n_seams.div_ceil(64));
+                    pass.set_bind_group(0, &self.bg_col, &[]);
+                    pass.set_pipeline(&self.pl_update_al_seams);
+                    pass.dispatch_workgroups(sx, sy, 1);
+                }
             }
         }
         self.gpu.queue.submit([enc.finish()]);
@@ -2114,6 +2653,498 @@ impl NedoSolver {
         self.ccfg_gpu.time_s = self.time_s as f32;
         self.gpu.queue.write_buffer(&self.pcfg_buf, 0, bytemuck::bytes_of(&self.pcfg_gpu));
         self.gpu.queue.write_buffer(&self.ccfg_buf, 0, bytemuck::bytes_of(&self.ccfg_gpu));
+    }
+
+    /// Writes the target substep `time_s` uniforms before executing a resumable step's chunks.
+    pub fn begin_resumable_step_time(&mut self) {
+        let target_t = (self.time_s + self.cfg.dt) as f32;
+        if self.has_ramped_constraints {
+            self.pcfg_gpu.time_s = target_t;
+            self.ccfg_gpu.time_s = target_t;
+            self.gpu
+                .queue
+                .write_buffer(&self.pcfg_buf, 0, bytemuck::bytes_of(&self.pcfg_gpu));
+            self.gpu
+                .queue
+                .write_buffer(&self.ccfg_buf, 0, bytemuck::bytes_of(&self.ccfg_gpu));
+        }
+    }
+
+    /// Builds the resumable chunk list for one physics substep (`level == 1` coarse, `level >= 2` fine sliced).
+    pub fn step_chunks(&self, level: u8) -> Vec<NedoStepChunk> {
+        let has_contact = (self.cfg.self_contact && self.n_tris > 0) || self.n_col_tris > 0;
+        let mut chunks = Vec::new();
+        let push_detect = |chunks: &mut Vec<NedoStepChunk>, iterate_after: u32, with_reset: bool| {
+            if !has_contact {
+                if with_reset {
+                    chunks.push(NedoStepChunk {
+                        ops: vec![NedoOp::ResetRef],
+                        kind: NedoChunkKind::Other,
+                        iterate_after,
+                        sweep_completed: false,
+                        finishes_step: false,
+                    });
+                }
+                return;
+            }
+            if level < 2 {
+                let mut ops = Vec::new();
+                if with_reset {
+                    ops.push(NedoOp::ResetRef);
+                }
+                ops.push(NedoOp::DetectAll);
+                chunks.push(NedoStepChunk {
+                    ops,
+                    kind: NedoChunkKind::Detect,
+                    iterate_after,
+                    sweep_completed: false,
+                    finishes_step: false,
+                });
+                return;
+            }
+            if with_reset {
+                chunks.push(NedoStepChunk {
+                    ops: vec![NedoOp::ResetRef],
+                    kind: NedoChunkKind::Other,
+                    iterate_after,
+                    sweep_completed: false,
+                    finishes_step: false,
+                });
+            }
+            chunks.push(NedoStepChunk {
+                ops: vec![NedoOp::DetectHashClearAndTris],
+                kind: NedoChunkKind::Detect,
+                iterate_after,
+                sweep_completed: false,
+                finishes_step: false,
+            });
+            if self.cfg.self_contact && self.n_tris > 0 {
+                let mut off = 0u32;
+                let mut slot = 1u32;
+                while off < self.n_tris {
+                    let count = (self.n_tris - off).min(DETECT_SLICE_SIZE);
+                    chunks.push(NedoStepChunk {
+                        ops: vec![NedoOp::DetectTriSlice {
+                            slice_slot: slot,
+                            count,
+                        }],
+                        kind: NedoChunkKind::Detect,
+                        iterate_after,
+                        sweep_completed: false,
+                        finishes_step: false,
+                    });
+                    off += count;
+                    slot += 1;
+                }
+                off = 0;
+                slot = 1;
+                while off < self.n_verts {
+                    let count = (self.n_verts - off).min(DETECT_SLICE_SIZE);
+                    chunks.push(NedoStepChunk {
+                        ops: vec![NedoOp::DetectVtSlice {
+                            slice_slot: slot,
+                            count,
+                        }],
+                        kind: NedoChunkKind::Detect,
+                        iterate_after,
+                        sweep_completed: false,
+                        finishes_step: false,
+                    });
+                    off += count;
+                    slot += 1;
+                }
+                if self.max_ee_pairs > 0 && self.n_edges > 0 {
+                    chunks.push(NedoStepChunk {
+                        ops: vec![NedoOp::DetectEePrep],
+                        kind: NedoChunkKind::Detect,
+                        iterate_after,
+                        sweep_completed: false,
+                        finishes_step: false,
+                    });
+                    off = 0;
+                    slot = 1;
+                    while off < self.n_edges {
+                        let count = (self.n_edges - off).min(DETECT_SLICE_SIZE);
+                        chunks.push(NedoStepChunk {
+                            ops: vec![NedoOp::DetectEeInsertSlice {
+                                slice_slot: slot,
+                                count,
+                            }],
+                            kind: NedoChunkKind::Detect,
+                            iterate_after,
+                            sweep_completed: false,
+                            finishes_step: false,
+                        });
+                        off += count;
+                        slot += 1;
+                    }
+                    off = 0;
+                    slot = 1;
+                    while off < self.n_edges {
+                        let count = (self.n_edges - off).min(DETECT_SLICE_SIZE);
+                        chunks.push(NedoStepChunk {
+                            ops: vec![NedoOp::DetectEeSlice {
+                                slice_slot: slot,
+                                count,
+                            }],
+                            kind: NedoChunkKind::Detect,
+                            iterate_after,
+                            sweep_completed: false,
+                            finishes_step: false,
+                        });
+                        off += count;
+                        slot += 1;
+                    }
+                }
+                chunks.push(NedoStepChunk {
+                    ops: vec![NedoOp::DetectPrepIndirect],
+                    kind: NedoChunkKind::Detect,
+                    iterate_after,
+                    sweep_completed: false,
+                    finishes_step: false,
+                });
+            }
+            if self.ccfg_gpu.off_col_cands != 0 {
+                let mut off = 0u32;
+                let mut slot = 1u32;
+                while off < self.n_verts {
+                    let count = (self.n_verts - off).min(DETECT_SLICE_SIZE);
+                    chunks.push(NedoStepChunk {
+                        ops: vec![NedoOp::DetectBodySlice {
+                            slice_slot: slot,
+                            count,
+                        }],
+                        kind: NedoChunkKind::Detect,
+                        iterate_after,
+                        sweep_completed: false,
+                        finishes_step: false,
+                    });
+                    off += count;
+                    slot += 1;
+                }
+            }
+        };
+
+        chunks.push(NedoStepChunk {
+            ops: vec![NedoOp::BeginStep],
+            kind: NedoChunkKind::Other,
+            iterate_after: 0,
+            sweep_completed: false,
+            finishes_step: false,
+        });
+        push_detect(&mut chunks, 0, false);
+        chunks.push(NedoStepChunk {
+            ops: vec![NedoOp::PredictAndDat],
+            kind: NedoChunkKind::Other,
+            iterate_after: 0,
+            sweep_completed: false,
+            finishes_step: false,
+        });
+
+        let mut cheb_iter = 0u32;
+        for iter in 0..self.cfg.iterations {
+            if has_contact
+                && self.cfg.detect_every_iters > 0
+                && iter > 0
+                && iter % self.cfg.detect_every_iters == 0
+            {
+                push_detect(&mut chunks, iter, true);
+                cheb_iter = 0;
+            }
+            if self.cfg.colored_gauss_seidel {
+                if level < 2 {
+                    let mut ops = Vec::new();
+                    if self.n_cords > 0 {
+                        ops.push(NedoOp::ReduceCords);
+                    }
+                    for (ci, &(_, c_len)) in self.color_ranges.iter().enumerate() {
+                        if c_len == 0 {
+                            continue;
+                        }
+                        ops.push(NedoOp::ColourSweep {
+                            slice_slot: ci as u32,
+                            count: c_len,
+                            dat_apply: has_contact && self.cfg.enable_dat,
+                        });
+                    }
+                    ops.push(NedoOp::SweepTail { cheb_iter });
+                    chunks.push(NedoStepChunk {
+                        ops,
+                        kind: NedoChunkKind::Colour,
+                        iterate_after: iter + 1,
+                        sweep_completed: true,
+                        finishes_step: false,
+                    });
+                } else {
+                    if self.n_cords > 0 {
+                        chunks.push(NedoStepChunk {
+                            ops: vec![NedoOp::ReduceCords],
+                            kind: NedoChunkKind::Other,
+                            iterate_after: iter,
+                            sweep_completed: false,
+                            finishes_step: false,
+                        });
+                    }
+                    for subs in &self.color_sub_slices {
+                        let last_idx = subs.len().saturating_sub(1);
+                        for (si, &(slot, sub_len)) in subs.iter().enumerate() {
+                            chunks.push(NedoStepChunk {
+                                ops: vec![NedoOp::ColourSweep {
+                                    slice_slot: slot,
+                                    count: sub_len,
+                                    dat_apply: si == last_idx && has_contact && self.cfg.enable_dat,
+                                }],
+                                kind: NedoChunkKind::Colour,
+                                iterate_after: iter,
+                                sweep_completed: false,
+                                finishes_step: false,
+                            });
+                        }
+                    }
+                    chunks.push(NedoStepChunk {
+                        ops: vec![NedoOp::SweepTail { cheb_iter }],
+                        kind: NedoChunkKind::SweepTail,
+                        iterate_after: iter + 1,
+                        sweep_completed: true,
+                        finishes_step: false,
+                    });
+                }
+                if self.pl_cheb.is_some() {
+                    cheb_iter += 1;
+                }
+            } else {
+                let mut ops = Vec::new();
+                if self.n_cords > 0 {
+                    ops.push(NedoOp::ReduceCords);
+                }
+                ops.push(NedoOp::JacobiIter { cheb_iter });
+                chunks.push(NedoStepChunk {
+                    ops,
+                    kind: NedoChunkKind::Colour,
+                    iterate_after: iter + 1,
+                    sweep_completed: true,
+                    finishes_step: false,
+                });
+                if self.pl_cheb.is_some() {
+                    cheb_iter += 1;
+                }
+            }
+        }
+
+        chunks.push(NedoStepChunk {
+            ops: vec![NedoOp::FinishStep],
+            kind: NedoChunkKind::Other,
+            iterate_after: self.cfg.iterations,
+            sweep_completed: false,
+            finishes_step: true,
+        });
+        chunks
+    }
+
+    /// Encodes a batch of `NedoOp`s into one compute pass and advances `step_count`/`time_s` on `FinishStep`.
+    pub fn encode_ops(&mut self, ops: &[NedoOp]) {
+        let (vx, vy) = dispatch_2d(self.n_verts.div_ceil(64));
+        let (tx, ty) = dispatch_2d(self.n_verts.div_ceil(self.tile_verts));
+        let mut finished = false;
+        let mut enc = self.gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("nedo-slice"),
+                timestamp_writes: None,
+            });
+            for op in ops {
+                match *op {
+                    NedoOp::BeginStep => {
+                        pass.set_bind_group(0, &self.bg_phys, &[]);
+                        pass.set_pipeline(&self.pl_begin);
+                        pass.dispatch_workgroups(vx, vy, 1);
+                        if self.has_al_seams && self.n_seams > 0 {
+                            let (sx, sy) = dispatch_2d(self.n_seams.div_ceil(64));
+                            pass.set_bind_group(0, &self.bg_col, &[]);
+                            pass.set_pipeline(&self.pl_prep_al_normals);
+                            pass.dispatch_workgroups(sx, sy, 1);
+                        }
+                    }
+                    NedoOp::DetectAll => {
+                        self.record_detect(&mut pass);
+                    }
+                    NedoOp::DetectHashClearAndTris => {
+                        let (hx, hy) = dispatch_2d(HASH_SIZE.max(self.n_verts).div_ceil(64));
+                        pass.set_bind_group(0, &self.bg_col, &[]);
+                        pass.set_pipeline(&self.pl_hash_clear);
+                        pass.dispatch_workgroups(hx, hy, 1);
+                    }
+                    NedoOp::DetectTriSlice { slice_slot, count } => {
+                        let (sx, sy) = dispatch_2d(count.div_ceil(64));
+                        pass.set_bind_group(0, &self.bg_col, &[]);
+                        pass.set_bind_group(1, &self.bg_detect_slice, &[slice_slot * self.detect_slice_stride]);
+                        pass.set_pipeline(&self.pl_hash_insert);
+                        pass.dispatch_workgroups(sx, sy, 1);
+                    }
+                    NedoOp::DetectVtSlice { slice_slot, count } => {
+                        let (sx, sy) = dispatch_2d(count.div_ceil(64));
+                        pass.set_bind_group(0, &self.bg_col, &[]);
+                        pass.set_bind_group(1, &self.bg_detect_slice, &[slice_slot * self.detect_slice_stride]);
+                        pass.set_pipeline(&self.pl_detect_vt);
+                        pass.dispatch_workgroups(sx, sy, 1);
+                    }
+                    NedoOp::DetectEePrep => {
+                        let (cx, cy) = dispatch_2d(HASH_SIZE.div_ceil(64));
+                        pass.set_bind_group(0, &self.bg_col, &[]);
+                        pass.set_pipeline(&self.pl_hash_clear_counts);
+                        pass.dispatch_workgroups(cx, cy, 1);
+                    }
+                    NedoOp::DetectEeInsertSlice { slice_slot, count } => {
+                        let (sx, sy) = dispatch_2d(count.div_ceil(64));
+                        pass.set_bind_group(0, &self.bg_col, &[]);
+                        pass.set_bind_group(1, &self.bg_detect_slice, &[slice_slot * self.detect_slice_stride]);
+                        pass.set_pipeline(&self.pl_hash_insert_edges);
+                        pass.dispatch_workgroups(sx, sy, 1);
+                    }
+                    NedoOp::DetectEeSlice { slice_slot, count } => {
+                        let (sx, sy) = dispatch_2d(count.div_ceil(64));
+                        pass.set_bind_group(0, &self.bg_col, &[]);
+                        pass.set_bind_group(1, &self.bg_detect_slice, &[slice_slot * self.detect_slice_stride]);
+                        pass.set_pipeline(&self.pl_detect_ee);
+                        pass.dispatch_workgroups(sx, sy, 1);
+                    }
+                    NedoOp::DetectPrepIndirect => {
+                        pass.set_bind_group(0, &self.bg_indirect, &[]);
+                        pass.set_pipeline(&self.pl_prep_indirect);
+                        pass.dispatch_workgroups(1, 1, 1);
+                    }
+                    NedoOp::DetectBodySlice { slice_slot, count } => {
+                        let (sx, sy) = dispatch_2d(count.div_ceil(64));
+                        pass.set_bind_group(0, &self.bg_col, &[]);
+                        pass.set_bind_group(1, &self.bg_detect_slice, &[slice_slot * self.detect_slice_stride]);
+                        pass.set_pipeline(&self.pl_detect_body);
+                        pass.dispatch_workgroups(sx, sy, 1);
+                    }
+                    NedoOp::PredictAndDat => {
+                        pass.set_bind_group(0, &self.bg_phys, &[]);
+                        pass.set_pipeline(&self.pl_predict);
+                        pass.dispatch_workgroups(vx, vy, 1);
+                        self.record_dat(&mut pass);
+                    }
+                    NedoOp::ResetRef => {
+                        pass.set_bind_group(0, &self.bg_phys, &[]);
+                        pass.set_pipeline(&self.pl_reset_ref);
+                        pass.dispatch_workgroups(vx, vy, 1);
+                    }
+                    NedoOp::ReduceCords => {
+                        if self.n_cords > 0 {
+                            pass.set_bind_group(0, &self.bg_col, &[]);
+                            pass.set_pipeline(&self.pl_reduce_cords);
+                            pass.dispatch_workgroups(self.n_cords, 1, 1);
+                        }
+                    }
+                    NedoOp::ColourSweep {
+                        slice_slot,
+                        count,
+                        dat_apply,
+                    } => {
+                        let slice_off = slice_slot * self.color_stride;
+                        let (cx, cy) = dispatch_2d(count.div_ceil(64));
+                        pass.set_bind_group(0, &self.bg_solve_color, &[]);
+                        pass.set_pipeline(&self.pl_solve_color);
+                        pass.set_bind_group(1, &self.bg_color_slice, &[slice_off]);
+                        pass.dispatch_workgroups(cx, cy, 1);
+                        if dat_apply {
+                            pass.set_bind_group(0, &self.bg_col, &[]);
+                            pass.set_pipeline(&self.pl_dat_apply);
+                            pass.dispatch_workgroups(vx, vy, 1);
+                        }
+                    }
+                    NedoOp::SweepTail { cheb_iter } => {
+                        if let (Some(pl_ch), Some(bg_ch)) = (&self.pl_cheb, &self.bg_cheb) {
+                            let off = cheb_iter.min(self.cheb_slots - 1) * self.cheb_stride;
+                            pass.set_bind_group(0, bg_ch, &[off]);
+                            pass.set_pipeline(pl_ch);
+                            pass.dispatch_workgroups(vx, vy, 1);
+                        }
+                        self.record_dat(&mut pass);
+                    }
+                    NedoOp::JacobiIter { cheb_iter } => {
+                        pass.set_bind_group(0, &self.bg_phys, &[]);
+                        pass.set_pipeline(&self.pl_eval_elem);
+                        pass.dispatch_workgroups(vx, vy, 1);
+                        self.record_extra_grads(&mut pass, vx, vy);
+
+                        pass.set_bind_group(0, &self.bg_net, &[]);
+                        pass.set_pipeline(&self.pl_reduce);
+                        pass.dispatch_workgroups(self.n_parts, 1, 1);
+                        if self.cfg.reflection_equivariance {
+                            for bg_oct in &self.bg_net_octs {
+                                pass.set_bind_group(0, bg_oct, &[]);
+                                pass.set_pipeline(&self.pl_encode);
+                                pass.dispatch_workgroups(tx, ty, 1);
+                                pass.set_pipeline(&self.pl_update);
+                                pass.dispatch_workgroups(tx, ty, 1);
+                                pass.set_pipeline(&self.pl_scale);
+                                pass.dispatch_workgroups(1, 1, 1);
+                            }
+                        } else {
+                            pass.set_bind_group(0, &self.bg_net, &[]);
+                            pass.set_pipeline(&self.pl_encode);
+                            pass.dispatch_workgroups(tx, ty, 1);
+                            pass.set_pipeline(&self.pl_update);
+                            pass.dispatch_workgroups(tx, ty, 1);
+                            pass.set_pipeline(&self.pl_scale);
+                            pass.dispatch_workgroups(1, 1, 1);
+                        }
+
+                        pass.set_bind_group(0, &self.bg_phys, &[]);
+                        pass.set_pipeline(&self.pl_propose);
+                        pass.dispatch_workgroups(vx, vy, 1);
+                        if let (Some(pl_ch), Some(bg_ch)) = (&self.pl_cheb, &self.bg_cheb) {
+                            let off = cheb_iter.min(self.cheb_slots - 1) * self.cheb_stride;
+                            pass.set_bind_group(0, bg_ch, &[off]);
+                            pass.set_pipeline(pl_ch);
+                            pass.dispatch_workgroups(vx, vy, 1);
+                        }
+                        self.record_dat(&mut pass);
+
+                        pass.set_bind_group(0, &self.bg_phys, &[]);
+                        pass.set_pipeline(&self.pl_accept);
+                        pass.dispatch_workgroups(vx, vy, 1);
+                    }
+                    NedoOp::FinishStep => {
+                        pass.set_bind_group(0, &self.bg_phys, &[]);
+                        pass.set_pipeline(&self.pl_eval_elem);
+                        pass.dispatch_workgroups(vx, vy, 1);
+                        self.record_extra_grads(&mut pass, vx, vy);
+                        pass.set_bind_group(0, &self.bg_phys, &[]);
+                        pass.set_pipeline(&self.pl_finish_vel);
+                        pass.dispatch_workgroups(vx, vy, 1);
+                        finished = true;
+                    }
+                }
+            }
+            if finished {
+                self.step_count += 1;
+                self.time_s += self.cfg.dt;
+                if self.has_al_seams
+                    && self.n_seams > 0
+                    && self.step_count.is_multiple_of(self.cfg.al_update_interval.max(1) as u64)
+                {
+                    let (sx, sy) = dispatch_2d(self.n_seams.div_ceil(64));
+                    pass.set_bind_group(0, &self.bg_col, &[]);
+                    pass.set_pipeline(&self.pl_update_al_seams);
+                    pass.dispatch_workgroups(sx, sy, 1);
+                }
+            }
+        }
+        self.gpu.queue.submit([enc.finish()]);
+        if finished {
+            self.pcfg_gpu.time_s = self.time_s as f32;
+            self.ccfg_gpu.time_s = self.time_s as f32;
+            self.gpu
+                .queue
+                .write_buffer(&self.pcfg_buf, 0, bytemuck::bytes_of(&self.pcfg_gpu));
+            self.gpu
+                .queue
+                .write_buffer(&self.ccfg_buf, 0, bytemuck::bytes_of(&self.ccfg_gpu));
+        }
     }
 
     /// Runs one physics step with per-stage GPU hardware timestamps (`TIMESTAMP_QUERY`).
