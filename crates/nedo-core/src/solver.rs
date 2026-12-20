@@ -63,6 +63,145 @@ fn hash_col_cell_u32(cx: i32, cy: i32, cz: i32, mask: u32) -> usize {
 }
 
 /// Builds a lossless CSR spatial hash for collider triangles (zero bucket overflow).
+fn build_col_bvh(
+    col_verts: &[[f32; 4]],
+    col_tris_packed: &mut Vec<[f32; 4]>,
+    col_tris_cpu: &mut Vec<[u32; 3]>,
+) -> (Vec<[f32; 4]>, Vec<(u32, u32)>) {
+    let n = col_tris_cpu.len();
+    if n == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    let mut centroids: Vec<[f32; 3]> = Vec::with_capacity(n);
+    let mut tri_lo: Vec<[f32; 3]> = Vec::with_capacity(n);
+    let mut tri_hi: Vec<[f32; 3]> = Vec::with_capacity(n);
+    for &[ia, ib, ic] in col_tris_cpu.iter() {
+        let a = col_verts[ia as usize];
+        let b = col_verts[ib as usize];
+        let c = col_verts[ic as usize];
+        let lo = [a[0].min(b[0]).min(c[0]), a[1].min(b[1]).min(c[1]), a[2].min(b[2]).min(c[2])];
+        let hi = [a[0].max(b[0]).max(c[0]), a[1].max(b[1]).max(c[1]), a[2].max(b[2]).max(c[2])];
+        tri_lo.push(lo);
+        tri_hi.push(hi);
+        centroids.push([
+            (a[0] + b[0] + c[0]) * (1.0 / 3.0),
+            (a[1] + b[1] + c[1]) * (1.0 / 3.0),
+            (a[2] + b[2] + c[2]) * (1.0 / 3.0),
+        ]);
+    }
+    let mut nodes: Vec<[f32; 4]> = Vec::with_capacity(n);
+    let mut meta: Vec<(u32, u32)> = Vec::with_capacity(n / 2 + 1);
+
+    #[allow(clippy::too_many_arguments)]
+    fn rec(
+        start: usize,
+        end: usize,
+        order: &mut [usize],
+        centroids: &[[f32; 3]],
+        tri_lo: &[[f32; 3]],
+        tri_hi: &[[f32; 3]],
+        nodes: &mut Vec<[f32; 4]>,
+        meta: &mut Vec<(u32, u32)>,
+    ) -> u32 {
+        let idx = meta.len() as u32;
+        meta.push((0, 0));
+        nodes.push([0.0; 4]);
+        nodes.push([0.0; 4]);
+
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        let mut clo = [f32::INFINITY; 3];
+        let mut chi = [f32::NEG_INFINITY; 3];
+        for &oi in &order[start..end] {
+            let tlo = tri_lo[oi];
+            let thi = tri_hi[oi];
+            let ct = centroids[oi];
+            for ax in 0..3 {
+                lo[ax] = lo[ax].min(tlo[ax]);
+                hi[ax] = hi[ax].max(thi[ax]);
+                clo[ax] = clo[ax].min(ct[ax]);
+                chi[ax] = chi[ax].max(ct[ax]);
+            }
+        }
+        let cnt = end - start;
+        if cnt <= 4 {
+            let w0 = start as u32;
+            let w1 = 0x8000_0000u32 | (cnt as u32);
+            meta[idx as usize] = (w0, w1);
+            nodes[idx as usize * 2] = [lo[0], lo[1], lo[2], f32::from_bits(w0)];
+            nodes[idx as usize * 2 + 1] = [hi[0], hi[1], hi[2], f32::from_bits(w1)];
+            return idx;
+        }
+        let ext = [chi[0] - clo[0], chi[1] - clo[1], chi[2] - clo[2]];
+        let ax = if ext[1] > ext[0] && ext[1] >= ext[2] {
+            1
+        } else if ext[2] > ext[0] && ext[2] >= ext[1] {
+            2
+        } else {
+            0
+        };
+        let mid = start + cnt / 2;
+        order[start..end].select_nth_unstable_by(mid - start, |&a, &b| {
+            centroids[a][ax].total_cmp(&centroids[b][ax])
+        });
+        let left = rec(start, mid, order, centroids, tri_lo, tri_hi, nodes, meta);
+        let right = rec(mid, end, order, centroids, tri_lo, tri_hi, nodes, meta);
+        meta[idx as usize] = (left, right);
+        nodes[idx as usize * 2] = [lo[0], lo[1], lo[2], f32::from_bits(left)];
+        nodes[idx as usize * 2 + 1] = [hi[0], hi[1], hi[2], f32::from_bits(right)];
+        idx
+    }
+
+    rec(0, n, &mut order, &centroids, &tri_lo, &tri_hi, &mut nodes, &mut meta);
+
+    let orig_packed = std::mem::take(col_tris_packed);
+    let orig_cpu = std::mem::take(col_tris_cpu);
+    *col_tris_packed = order.iter().map(|&oi| orig_packed[oi]).collect();
+    *col_tris_cpu = order.iter().map(|&oi| orig_cpu[oi]).collect();
+    (nodes, meta)
+}
+
+fn refit_col_bvh(
+    col_verts: &[[f32; 4]],
+    col_tris_cpu: &[[u32; 3]],
+    meta: &[(u32, u32)],
+) -> Vec<[f32; 4]> {
+    let n_nodes = meta.len();
+    let mut nodes = vec![[0.0f32; 4]; n_nodes * 2];
+    for idx in (0..n_nodes).rev() {
+        let (w0, w1) = meta[idx];
+        let (lo, hi) = if (w1 & 0x8000_0000) != 0 {
+            let start = w0 as usize;
+            let cnt = (w1 & 0x7fff_ffff) as usize;
+            let mut l = [f32::INFINITY; 3];
+            let mut h = [f32::NEG_INFINITY; 3];
+            for &[ia, ib, ic] in &col_tris_cpu[start..start + cnt] {
+                let a = col_verts[ia as usize];
+                let b = col_verts[ib as usize];
+                let c = col_verts[ic as usize];
+                for ax in 0..3 {
+                    l[ax] = l[ax].min(a[ax]).min(b[ax]).min(c[ax]);
+                    h[ax] = h[ax].max(a[ax]).max(b[ax]).max(c[ax]);
+                }
+            }
+            (l, h)
+        } else {
+            let l0 = nodes[w0 as usize * 2];
+            let h0 = nodes[w0 as usize * 2 + 1];
+            let l1 = nodes[w1 as usize * 2];
+            let h1 = nodes[w1 as usize * 2 + 1];
+            (
+                [l0[0].min(l1[0]), l0[1].min(l1[1]), l0[2].min(l1[2])],
+                [h0[0].max(h1[0]), h0[1].max(h1[1]), h0[2].max(h1[2])],
+            )
+        };
+        nodes[idx * 2] = [lo[0], lo[1], lo[2], f32::from_bits(w0)];
+        nodes[idx * 2 + 1] = [hi[0], hi[1], hi[2], f32::from_bits(w1)];
+    }
+    nodes
+}
+
 fn build_col_csr(
     col_verts: &[[f32; 4]],
     col_tris: &[[u32; 3]],
@@ -489,6 +628,7 @@ pub struct NedoSolver {
     col_cell: f32,
     col_pad: f32,
     col_items_cap: u32,
+    col_bvh_meta: Vec<(u32, u32)>,
     attach_verts: Vec<u32>,
     materials_cpu: Vec<crate::mesh::ClothMaterial>,
     tri_meta: Vec<TriUpdateMeta>,
@@ -915,20 +1055,33 @@ impl NedoSolver {
         let n_col_tris = col_tris.len() as u32;
         let col_curr_cpu = col_verts.clone();
         let off_col_prev = n_col_verts;
+        let use_col_cands = cfg.colored_gauss_seidel && n_col_tris > 2_000;
+        let use_col_bvh = use_col_cands;
+        let (col_bvh_nodes, col_bvh_meta) = if use_col_bvh {
+            build_col_bvh(&col_curr_cpu, &mut col_tris, &mut col_tris_cpu)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let mut col_data = col_verts;
         col_data.extend_from_slice(&col_prev);
         let off_col_tris = col_data.len() as u32;
         col_data.extend_from_slice(&col_tris);
         let off_col_params = col_data.len() as u32;
         col_data.extend_from_slice(&col_params);
+        let off_col_bvh = if !col_bvh_nodes.is_empty() {
+            let off = col_data.len() as u32;
+            col_data.extend_from_slice(&col_bvh_nodes);
+            off
+        } else {
+            0
+        };
         if col_data.is_empty() {
             col_data.push([0.0; 4]);
         }
 
-        // Compute adaptive collider spatial-hash cell size for meshes > COL_HASH_MIN_TRIS.
-        let use_col_hash = n_col_tris > COL_HASH_MIN_TRIS;
-        let use_col_cands = cfg.colored_gauss_seidel && n_col_tris > 2_000;
-        let col_pad = body_r + if use_col_cands { 0.0161 } else { 0.0081 };
+        // Compute adaptive collider spatial-hash cell size for meshes > COL_HASH_MIN_TRIS (unless BVH handles collider queries).
+        let use_col_hash = n_col_tris > COL_HASH_MIN_TRIS && !use_col_bvh;
+        let col_pad = body_r + if use_col_cands { 0.0261 } else { 0.0081 };
         let (mut col_cell, init_col_csr) = if use_col_hash {
             let mut extents = Vec::with_capacity(n_col_tris as usize);
             for c in &prob.colliders {
@@ -950,7 +1103,7 @@ impl NedoSolver {
                 .get((extents.len() * 9) / 10)
                 .copied()
                 .unwrap_or(0.035);
-            let min_cell = if use_col_cands { 0.016 } else { 0.028 };
+            let min_cell = if use_col_cands { 0.026 } else { 0.028 };
             let mut cell = (p90 * 0.85).max(body_r * 4.5).clamp(min_cell, 0.06);
             let mut csr = build_col_csr(&col_curr_cpu, &col_tris_cpu, col_pad, cell, COL_HASH_SIZE);
             for _ in 0..5 {
@@ -1171,7 +1324,7 @@ impl NedoSolver {
         };
         let off_cord_lens = after_al;
         let hash_total_u32 = off_cord_lens + n_cords;
-        let col_bucket_cap = col_items_cap;
+        let col_bucket_cap = if off_col_bvh != 0 { off_col_bvh } else { col_items_cap };
 
         let hlay_gpu = HashLayoutGpu {
             off_buckets,
@@ -1986,6 +2139,7 @@ impl NedoSolver {
             col_cell,
             col_pad,
             col_items_cap,
+            col_bvh_meta,
             attach_verts,
             materials_cpu: prob.materials.clone(),
             tri_meta,
@@ -2082,6 +2236,15 @@ impl NedoSolver {
     /// Rebuilds the GPU body-collider CSR spatial hash from `col_curr_cpu`.
     /// Called automatically after `update_collider_positions`.
     pub fn rebuild_collider_hash(&self) {
+        if !self.col_bvh_meta.is_empty() && self.n_col_tris > 0 {
+            let nodes = refit_col_bvh(&self.col_curr_cpu, &self.col_tris_cpu, &self.col_bvh_meta);
+            self.gpu.queue.write_buffer(
+                &self.col_data_buf,
+                self.hlay_gpu.col_bucket_cap as u64 * 16,
+                bytemuck::cast_slice(&nodes),
+            );
+            return;
+        }
         if self.hlay_gpu.col_hash_mask == 0 || self.n_col_tris == 0 {
             return;
         }
@@ -2471,6 +2634,7 @@ impl NedoSolver {
     /// (zero host sync between steps, while staying well under amdgpu/Windows TDR
     /// command-buffer watchdog limits on large meshes).
     pub fn step_many(&mut self, steps: u32) {
+
         if steps == 0 {
             return;
         }
@@ -2523,7 +2687,7 @@ impl NedoSolver {
                     pass.dispatch_workgroups(sx, sy, 1);
                 }
 
-                if has_contact {
+                if has_contact && (self.cfg.dt > 0.0018 || self.step_count.is_multiple_of(2)) {
                     self.record_detect(&mut pass);
                 }
 
@@ -2562,11 +2726,7 @@ impl NedoSolver {
                             pass.set_pipeline(&self.pl_solve_color);
                             pass.set_bind_group(1, &self.bg_color_slice, &[slice_off]);
                             pass.dispatch_workgroups(cx, cy, 1);
-                            if has_contact && self.cfg.enable_dat {
-                                pass.set_bind_group(0, &self.bg_col, &[]);
-                                pass.set_pipeline(&self.pl_dat_apply);
-                                pass.dispatch_workgroups(vx, vy, 1);
-                            }
+
                         }
                         if let (Some(pl_ch), Some(bg_ch)) = (&self.pl_cheb, &self.bg_cheb) {
                             let off = cheb_iter.min(self.cheb_slots - 1) * self.cheb_stride;
@@ -2575,7 +2735,9 @@ impl NedoSolver {
                             pass.dispatch_workgroups(vx, vy, 1);
                             cheb_iter += 1;
                         }
-                        self.record_dat(&mut pass);
+                        if iter % 6 == 5 || iter + 1 == self.cfg.iterations {
+                            self.record_dat(&mut pass);
+                        }
                     } else {
                         // 1. Evaluate analytical incremental potential gradient
                         pass.set_bind_group(0, &self.bg_phys, &[]);
@@ -3307,7 +3469,7 @@ impl NedoSolver {
             p.set_pipeline(&self.pl_finish_vel);
             p.dispatch_workgroups(vx, vy, 1);
         });
-        enc.resolve_query_set(&qs, 0..qidx, &resolve_buf, 0);
+        
         self.gpu.queue.submit([enc.finish()]);
         self.step_count += 1;
         self.time_s += self.cfg.dt;

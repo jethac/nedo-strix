@@ -1302,58 +1302,149 @@ fn eval_vertex_body_contact(i: u32) {
     // (e.g. mannequin torso + neck + arm) uses exact Baerentzen-Aanaes SDF per solid.
     var slots = array<ColSlot, 3>(empty_col_slot(), empty_col_slot(), empty_col_slot());
 
-    let use_hash = hlay.col_hash_mask != 0u;
-    var count = ccfg.n_col_tris;
-    var bucket_base = 0u;
-    if (use_hash) {
-        let inv_c = bitcast<f32>(hlay.col_inv_cell_bits);
-        let cell = vec3<i32>(floor(x * inv_c));
-        let h = hash_col_cell(cell.x, cell.y, cell.z);
-        let start = atomicLoad(&hash_buf[hlay.off_col_hash + h]);
-        let end = atomicLoad(&hash_buf[hlay.off_col_hash + h + 1u]);
-        count = end - start;
-        bucket_base = hlay.off_col_buckets + start;
-    }
+    let xr = state_buf[n + i].xyz;
+    let dx_xr = x - xr;
+    let use_cands_bce = (ccfg.off_col_cands != 0u) && (dot(dx_xr, dx_xr) <= 0.017 * 0.017);
+    let use_bvh_bce = !use_cands_bce && (hlay.col_hash_mask == 0u) && (hlay.col_bucket_cap != 0u);
 
-    for (var s = 0u; s < count; s++) {
-        let ti = select(s, atomicLoad(&hash_buf[bucket_base + s]), use_hash);
-        let tri = col_data[hlay.off_col_tris + ti];
-        let ia = bitcast<u32>(tri.x);
-        let ib = bitcast<u32>(tri.y);
-        let ic = bitcast<u32>(tri.z);
-        let cid = bitcast<u32>(tri.w);
-        let a = col_data[ia].xyz;
-        let b = col_data[ib].xyz;
-        let c = col_data[ic].xyz;
-        let lo = min(a, min(b, c)) - vec3<f32>(search_r);
-        let hi = max(a, max(b, c)) + vec3<f32>(search_r);
-        if (any(x < lo) || any(x > hi)) { continue; }
-        let ct = closest_on_tri(x, a, b, c);
-        let dv = x - ct.p;
-        let d2 = dot(dv, dv);
-        if (d2 >= search_r2) { continue; }
-        let face_raw = cross(b - a, c - a);
-        let flen = length(face_raw);
-        if (flen <= 1.0e-12) { continue; }
-        let face = face_raw / flen;
-        let pa = col_data[hlay.off_col_prev + ia].xyz;
-        let pb = col_data[hlay.off_col_prev + ib].xyz;
-        let pc = col_data[hlay.off_col_prev + ic].xyz;
-        let pt = pa * ct.bary.x + pb * ct.bary.y + pc * ct.bary.z;
-
-        if (slots[0].hit == 0u || slots[0].cid == cid) {
-            slots[0] = update_col_slot(slots[0], cid, d2, dv, face, ct.p, pt);
-        } else if (slots[1].hit == 0u || slots[1].cid == cid) {
-            slots[1] = update_col_slot(slots[1], cid, d2, dv, face, ct.p, pt);
-        } else if (slots[2].hit == 0u || slots[2].cid == cid) {
-            slots[2] = update_col_slot(slots[2], cid, d2, dv, face, ct.p, pt);
-        } else {
-            // More than 3 solids in one cell: evict farthest slot if this hit is closer
-            var far_k = 0u;
-            if (slots[1].best_d2 > slots[far_k].best_d2) { far_k = 1u; }
-            if (slots[2].best_d2 > slots[far_k].best_d2) { far_k = 2u; }
-            if (d2 < slots[far_k].best_d2) {
-                slots[far_k] = update_col_slot(empty_col_slot(), cid, d2, dv, face, ct.p, pt);
+    if (use_bvh_bce) {
+        let off_bvh = hlay.col_bucket_cap;
+        let single_col = (off_bvh == hlay.off_col_params + 1u);
+        let r0 = col_data[off_bvh];
+        let r1 = col_data[off_bvh + 1u];
+        if (d2_aabb(x, r0.xyz, r1.xyz) < search_r2) {
+            var stack: array<u32, 48>;
+            var sp = 1u;
+            stack[0] = 0u;
+            while (sp > 0u) {
+                sp -= 1u;
+                let node = stack[sp];
+                let v0 = col_data[off_bvh + node * 2u];
+                let v1 = col_data[off_bvh + node * 2u + 1u];
+                let eff_r2 = select(search_r2, min(search_r2, slots[0].best_d2 * (1.0 + 2.0e-5) + 1.0e-9), single_col && slots[0].hit != 0u);
+                if (d2_aabb(x, v0.xyz, v1.xyz) >= eff_r2) { continue; }
+                let w0 = bitcast<u32>(v0.w);
+                let w1 = bitcast<u32>(v1.w);
+                if ((w1 & 0x80000000u) != 0u) {
+                    let cnt = w1 & 0x7fffffffu;
+                    for (var k_t = 0u; k_t < cnt; k_t++) {
+                        let ti = w0 + k_t;
+                        let tri = col_data[hlay.off_col_tris + ti];
+                        let ia = bitcast<u32>(tri.x);
+                        let ib = bitcast<u32>(tri.y);
+                        let ic = bitcast<u32>(tri.z);
+                        let cid = bitcast<u32>(tri.w);
+                        let a = col_data[ia].xyz;
+                        let b = col_data[ib].xyz;
+                        let c = col_data[ic].xyz;
+                        let lo = min(a, min(b, c)) - vec3<f32>(search_r);
+                        let hi = max(a, max(b, c)) + vec3<f32>(search_r);
+                        if (any(x < lo) || any(x > hi)) { continue; }
+                        let ct = closest_on_tri(x, a, b, c);
+                        let dv = x - ct.p;
+                        let d2 = dot(dv, dv);
+                        if (d2 >= search_r2) { continue; }
+                        let face_raw = cross(b - a, c - a);
+                        let flen = length(face_raw);
+                        if (flen <= 1.0e-12) { continue; }
+                        let face = face_raw / flen;
+                        let pa = col_data[hlay.off_col_prev + ia].xyz;
+                        let pb = col_data[hlay.off_col_prev + ib].xyz;
+                        let pc = col_data[hlay.off_col_prev + ic].xyz;
+                        let pt = pa * ct.bary.x + pb * ct.bary.y + pc * ct.bary.z;
+                        if (slots[0].hit == 0u || slots[0].cid == cid) {
+                            slots[0] = update_col_slot(slots[0], cid, d2, dv, face, ct.p, pt);
+                        } else if (slots[1].hit == 0u || slots[1].cid == cid) {
+                            slots[1] = update_col_slot(slots[1], cid, d2, dv, face, ct.p, pt);
+                        } else if (slots[2].hit == 0u || slots[2].cid == cid) {
+                            slots[2] = update_col_slot(slots[2], cid, d2, dv, face, ct.p, pt);
+                        } else {
+                            var far_k = 0u;
+                            if (slots[1].best_d2 > slots[far_k].best_d2) { far_k = 1u; }
+                            if (slots[2].best_d2 > slots[far_k].best_d2) { far_k = 2u; }
+                            if (d2 < slots[far_k].best_d2) {
+                                slots[far_k] = update_col_slot(empty_col_slot(), cid, d2, dv, face, ct.p, pt);
+                            }
+                        }
+                    }
+                } else {
+                    let l0 = col_data[off_bvh + w0 * 2u];
+                    let l1 = col_data[off_bvh + w0 * 2u + 1u];
+                    let r0c = col_data[off_bvh + w1 * 2u];
+                    let r1c = col_data[off_bvh + w1 * 2u + 1u];
+                    let dl = d2_aabb(x, l0.xyz, l1.xyz);
+                    let dr = d2_aabb(x, r0c.xyz, r1c.xyz);
+                    if (dl < eff_r2 && dr < eff_r2) {
+                        if (dl < dr) {
+                            if (sp < 48u) { stack[sp] = w1; sp += 1u; }
+                            if (sp < 48u) { stack[sp] = w0; sp += 1u; }
+                        } else {
+                            if (sp < 48u) { stack[sp] = w0; sp += 1u; }
+                            if (sp < 48u) { stack[sp] = w1; sp += 1u; }
+                        }
+                    } else if (dl < eff_r2) {
+                        if (sp < 48u) { stack[sp] = w0; sp += 1u; }
+                    } else if (dr < eff_r2) {
+                        if (sp < 48u) { stack[sp] = w1; sp += 1u; }
+                    }
+                }
+            }
+        }
+    } else {
+        let use_hash = !use_cands_bce && hlay.col_hash_mask != 0u;
+        var count = ccfg.n_col_tris;
+        var bucket_base = 0u;
+        if (use_cands_bce) {
+            let cand_base = ccfg.off_col_cands + i * 13u;
+            count = min(atomicLoad(&hash_buf[cand_base]), MAX_COL_CANDS);
+            bucket_base = cand_base + 1u;
+        } else if (use_hash) {
+            let inv_c = bitcast<f32>(hlay.col_inv_cell_bits);
+            let cell = vec3<i32>(floor(x * inv_c));
+            let h = hash_col_cell(cell.x, cell.y, cell.z);
+            let start = atomicLoad(&hash_buf[hlay.off_col_hash + h]);
+            let end = atomicLoad(&hash_buf[hlay.off_col_hash + h + 1u]);
+            count = end - start;
+            bucket_base = hlay.off_col_buckets + start;
+        }
+        for (var s = 0u; s < count; s++) {
+            let ti = select(s, atomicLoad(&hash_buf[bucket_base + s]), use_cands_bce || use_hash);
+            let tri = col_data[hlay.off_col_tris + ti];
+            let ia = bitcast<u32>(tri.x);
+            let ib = bitcast<u32>(tri.y);
+            let ic = bitcast<u32>(tri.z);
+            let cid = bitcast<u32>(tri.w);
+            let a = col_data[ia].xyz;
+            let b = col_data[ib].xyz;
+            let c = col_data[ic].xyz;
+            let lo = min(a, min(b, c)) - vec3<f32>(search_r);
+            let hi = max(a, max(b, c)) + vec3<f32>(search_r);
+            if (any(x < lo) || any(x > hi)) { continue; }
+            let ct = closest_on_tri(x, a, b, c);
+            let dv = x - ct.p;
+            let d2 = dot(dv, dv);
+            if (d2 >= search_r2) { continue; }
+            let face_raw = cross(b - a, c - a);
+            let flen = length(face_raw);
+            if (flen <= 1.0e-12) { continue; }
+            let face = face_raw / flen;
+            let pa = col_data[hlay.off_col_prev + ia].xyz;
+            let pb = col_data[hlay.off_col_prev + ib].xyz;
+            let pc = col_data[hlay.off_col_prev + ic].xyz;
+            let pt = pa * ct.bary.x + pb * ct.bary.y + pc * ct.bary.z;
+            if (slots[0].hit == 0u || slots[0].cid == cid) {
+                slots[0] = update_col_slot(slots[0], cid, d2, dv, face, ct.p, pt);
+            } else if (slots[1].hit == 0u || slots[1].cid == cid) {
+                slots[1] = update_col_slot(slots[1], cid, d2, dv, face, ct.p, pt);
+            } else if (slots[2].hit == 0u || slots[2].cid == cid) {
+                slots[2] = update_col_slot(slots[2], cid, d2, dv, face, ct.p, pt);
+            } else {
+                var far_k = 0u;
+                if (slots[1].best_d2 > slots[far_k].best_d2) { far_k = 1u; }
+                if (slots[2].best_d2 > slots[far_k].best_d2) { far_k = 2u; }
+                if (d2 < slots[far_k].best_d2) {
+                    slots[far_k] = update_col_slot(empty_col_slot(), cid, d2, dv, face, ct.p, pt);
+                }
             }
         }
     }
@@ -1431,6 +1522,11 @@ fn eval_vertex_body_contact(i: u32) {
     }
 }
 
+fn d2_aabb(p: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> f32 {
+    let q = clamp(p, lo, hi) - p;
+    return dot(q, q);
+}
+
 @compute @workgroup_size(64)
 fn detect_body_cands(
     @builtin(global_invocation_id) gid: vec3<u32>,
@@ -1447,21 +1543,8 @@ fn detect_body_cands(
         return;
     }
     let xr = state_buf[n + i].xyz;
-    let cand_r = ccfg.body_radius + 0.016;
+    let cand_r = ccfg.body_radius + 0.026;
     let cand_r2 = cand_r * cand_r;
-    let use_hash = hlay.col_hash_mask != 0u;
-    var count = ccfg.n_col_tris;
-    var bucket_base = 0u;
-    if (use_hash) {
-        let inv_c = bitcast<f32>(hlay.col_inv_cell_bits);
-        let cell = vec3<i32>(floor(xr * inv_c));
-        let h = hash_col_cell(cell.x, cell.y, cell.z);
-        let start = atomicLoad(&hash_buf[hlay.off_col_hash + h]);
-        let end = atomicLoad(&hash_buf[hlay.off_col_hash + h + 1u]);
-        count = end - start;
-        bucket_base = hlay.off_col_buckets + start;
-    }
-
     var best_d2 = array<f32, 12>(
         1.0e30, 1.0e30, 1.0e30, 1.0e30, 1.0e30, 1.0e30,
         1.0e30, 1.0e30, 1.0e30, 1.0e30, 1.0e30, 1.0e30,
@@ -1469,29 +1552,113 @@ fn detect_body_cands(
     var best_ti = array<u32, 12>(0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
     var found = 0u;
 
-    for (var s = 0u; s < count; s++) {
-        let ti = select(s, atomicLoad(&hash_buf[bucket_base + s]), use_hash);
-        let tri = col_data[hlay.off_col_tris + ti];
-        let a = col_data[bitcast<u32>(tri.x)].xyz;
-        let b = col_data[bitcast<u32>(tri.y)].xyz;
-        let c = col_data[bitcast<u32>(tri.z)].xyz;
-        let lo = min(a, min(b, c)) - vec3<f32>(cand_r);
-        let hi = max(a, max(b, c)) + vec3<f32>(cand_r);
-        if (any(xr < lo) || any(xr > hi)) { continue; }
-        let ct = closest_on_tri(xr, a, b, c);
-        let dv = xr - ct.p;
-        let d2 = dot(dv, dv);
-        if (d2 >= cand_r2) { continue; }
-        if (found < MAX_COL_CANDS || d2 < best_d2[MAX_COL_CANDS - 1u]) {
-            var k = min(found, MAX_COL_CANDS - 1u);
-            while (k > 0u && d2 < best_d2[k - 1u]) {
-                best_d2[k] = best_d2[k - 1u];
-                best_ti[k] = best_ti[k - 1u];
-                k -= 1u;
+    let use_bvh = hlay.col_hash_mask == 0u && hlay.col_bucket_cap != 0u;
+    if (use_bvh) {
+        let off_bvh = hlay.col_bucket_cap;
+        let r0 = col_data[off_bvh];
+        let r1 = col_data[off_bvh + 1u];
+        if (d2_aabb(xr, r0.xyz, r1.xyz) < cand_r2) {
+            var stack: array<u32, 48>;
+            var sp = 0u;
+            stack[0] = 0u;
+            sp = 1u;
+            while (sp > 0u) {
+                sp -= 1u;
+                let node = stack[sp];
+                let v0 = col_data[off_bvh + node * 2u];
+                let v1 = col_data[off_bvh + node * 2u + 1u];
+                let eff_r2 = select(cand_r2, min(cand_r2, best_d2[MAX_COL_CANDS - 1u]), found == MAX_COL_CANDS);
+                if (d2_aabb(xr, v0.xyz, v1.xyz) >= eff_r2) { continue; }
+                let w0 = bitcast<u32>(v0.w);
+                let w1 = bitcast<u32>(v1.w);
+                if ((w1 & 0x80000000u) != 0u) {
+                    let cnt = w1 & 0x7fffffffu;
+                    for (var k_t = 0u; k_t < cnt; k_t++) {
+                        let ti = w0 + k_t;
+                        let tri = col_data[hlay.off_col_tris + ti];
+                        let a = col_data[bitcast<u32>(tri.x)].xyz;
+                        let b = col_data[bitcast<u32>(tri.y)].xyz;
+                        let c = col_data[bitcast<u32>(tri.z)].xyz;
+                        let lo = min(a, min(b, c)) - vec3<f32>(cand_r);
+                        let hi = max(a, max(b, c)) + vec3<f32>(cand_r);
+                        if (any(xr < lo) || any(xr > hi)) { continue; }
+                        let ct = closest_on_tri(xr, a, b, c);
+                        let dv = xr - ct.p;
+                        let d2 = dot(dv, dv);
+                        let cur_cut = select(cand_r2, min(cand_r2, best_d2[MAX_COL_CANDS - 1u]), found == MAX_COL_CANDS);
+                        if (d2 >= cur_cut) { continue; }
+                        if (found < MAX_COL_CANDS || d2 < best_d2[MAX_COL_CANDS - 1u]) {
+                            var k = min(found, MAX_COL_CANDS - 1u);
+                            while (k > 0u && d2 < best_d2[k - 1u]) {
+                                best_d2[k] = best_d2[k - 1u];
+                                best_ti[k] = best_ti[k - 1u];
+                                k -= 1u;
+                            }
+                            best_d2[k] = d2;
+                            best_ti[k] = ti;
+                            if (found < MAX_COL_CANDS) { found += 1u; }
+                        }
+                    }
+                } else {
+                    let l0 = col_data[off_bvh + w0 * 2u];
+                    let l1 = col_data[off_bvh + w0 * 2u + 1u];
+                    let r0c = col_data[off_bvh + w1 * 2u];
+                    let r1c = col_data[off_bvh + w1 * 2u + 1u];
+                    let dl = d2_aabb(xr, l0.xyz, l1.xyz);
+                    let dr = d2_aabb(xr, r0c.xyz, r1c.xyz);
+                    if (dl < eff_r2 && dr < eff_r2) {
+                        if (dl < dr) {
+                            if (sp < 48u) { stack[sp] = w1; sp += 1u; }
+                            if (sp < 48u) { stack[sp] = w0; sp += 1u; }
+                        } else {
+                            if (sp < 48u) { stack[sp] = w0; sp += 1u; }
+                            if (sp < 48u) { stack[sp] = w1; sp += 1u; }
+                        }
+                    } else if (dl < eff_r2) {
+                        if (sp < 48u) { stack[sp] = w0; sp += 1u; }
+                    } else if (dr < eff_r2) {
+                        if (sp < 48u) { stack[sp] = w1; sp += 1u; }
+                    }
+                }
             }
-            best_d2[k] = d2;
-            best_ti[k] = ti;
-            if (found < MAX_COL_CANDS) { found += 1u; }
+        }
+    } else {
+        let use_hash = hlay.col_hash_mask != 0u;
+        var count = ccfg.n_col_tris;
+        var bucket_base = 0u;
+        if (use_hash) {
+            let inv_c = bitcast<f32>(hlay.col_inv_cell_bits);
+            let cell = vec3<i32>(floor(xr * inv_c));
+            let h = hash_col_cell(cell.x, cell.y, cell.z);
+            let start = atomicLoad(&hash_buf[hlay.off_col_hash + h]);
+            let end = atomicLoad(&hash_buf[hlay.off_col_hash + h + 1u]);
+            count = end - start;
+            bucket_base = hlay.off_col_buckets + start;
+        }
+        for (var s = 0u; s < count; s++) {
+            let ti = select(s, atomicLoad(&hash_buf[bucket_base + s]), use_hash);
+            let tri = col_data[hlay.off_col_tris + ti];
+            let a = col_data[bitcast<u32>(tri.x)].xyz;
+            let b = col_data[bitcast<u32>(tri.y)].xyz;
+            let c = col_data[bitcast<u32>(tri.z)].xyz;
+            let lo = min(a, min(b, c)) - vec3<f32>(cand_r);
+            let hi = max(a, max(b, c)) + vec3<f32>(cand_r);
+            if (any(xr < lo) || any(xr > hi)) { continue; }
+            let ct = closest_on_tri(xr, a, b, c);
+            let dv = xr - ct.p;
+            let d2 = dot(dv, dv);
+            if (d2 >= cand_r2) { continue; }
+            if (found < MAX_COL_CANDS || d2 < best_d2[MAX_COL_CANDS - 1u]) {
+                var k = min(found, MAX_COL_CANDS - 1u);
+                while (k > 0u && d2 < best_d2[k - 1u]) {
+                    best_d2[k] = best_d2[k - 1u];
+                    best_ti[k] = best_ti[k - 1u];
+                    k -= 1u;
+                }
+                best_d2[k] = d2;
+                best_ti[k] = ti;
+                if (found < MAX_COL_CANDS) { found += 1u; }
+            }
         }
     }
 
@@ -1767,12 +1934,59 @@ fn dat_col_pass(
 
     var acc = empty_dat_acc();
 
-    if (ccfg.off_col_cands != 0u && rq <= ccfg.body_radius + 0.015) {
+    if (ccfg.off_col_cands != 0u && rq <= ccfg.body_radius + 0.025) {
         let cand_base = ccfg.off_col_cands + i * 13u;
         let cnt = min(atomicLoad(&hash_buf[cand_base]), MAX_COL_CANDS);
         for (var s = 0u; s < cnt; s++) {
             let ti = atomicLoad(&hash_buf[cand_base + 1u + s]);
             acc = test_dat_col_tri(ti, xr, rq, acc);
+        }
+    } else if (hlay.col_hash_mask == 0u && hlay.col_bucket_cap != 0u) {
+        let off_bvh = hlay.col_bucket_cap;
+        let single_col = (off_bvh == hlay.off_col_params + 1u);
+        let rq2 = rq * rq;
+        let r0 = col_data[off_bvh];
+        let r1 = col_data[off_bvh + 1u];
+        if (d2_aabb(xr, r0.xyz, r1.xyz) < rq2) {
+            var stack: array<u32, 48>;
+            var sp = 1u;
+            stack[0] = 0u;
+            while (sp > 0u) {
+                sp -= 1u;
+                let node = stack[sp];
+                let v0 = col_data[off_bvh + node * 2u];
+                let v1 = col_data[off_bvh + node * 2u + 1u];
+                let eff_r2 = select(rq2, min(rq2, acc.s0.best_d2 * (1.0 + 2.0e-5) + 1.0e-9), single_col && acc.s0.hit != 0u);
+                if (d2_aabb(xr, v0.xyz, v1.xyz) >= eff_r2) { continue; }
+                let w0 = bitcast<u32>(v0.w);
+                let w1 = bitcast<u32>(v1.w);
+                if ((w1 & 0x80000000u) != 0u) {
+                    let cnt = w1 & 0x7fffffffu;
+                    for (var k_t = 0u; k_t < cnt; k_t++) {
+                        acc = test_dat_col_tri(w0 + k_t, xr, rq, acc);
+                    }
+                } else {
+                    let l0 = col_data[off_bvh + w0 * 2u];
+                    let l1 = col_data[off_bvh + w0 * 2u + 1u];
+                    let r0c = col_data[off_bvh + w1 * 2u];
+                    let r1c = col_data[off_bvh + w1 * 2u + 1u];
+                    let dl = d2_aabb(xr, l0.xyz, l1.xyz);
+                    let dr = d2_aabb(xr, r0c.xyz, r1c.xyz);
+                    if (dl < eff_r2 && dr < eff_r2) {
+                        if (dl < dr) {
+                            if (sp < 48u) { stack[sp] = w1; sp += 1u; }
+                            if (sp < 48u) { stack[sp] = w0; sp += 1u; }
+                        } else {
+                            if (sp < 48u) { stack[sp] = w0; sp += 1u; }
+                            if (sp < 48u) { stack[sp] = w1; sp += 1u; }
+                        }
+                    } else if (dl < eff_r2) {
+                        if (sp < 48u) { stack[sp] = w0; sp += 1u; }
+                    } else if (dr < eff_r2) {
+                        if (sp < 48u) { stack[sp] = w1; sp += 1u; }
+                    }
+                }
+            }
         }
     } else if (hlay.col_hash_mask == 0u) {
         for (var ti = 0u; ti < ccfg.n_col_tris; ti++) {
@@ -1780,7 +1994,7 @@ fn dat_col_pass(
         }
     } else {
         let inv_c = bitcast<f32>(hlay.col_inv_cell_bits);
-        let base_pad = ccfg.body_radius + 0.008;
+        let base_pad = select(ccfg.body_radius + 0.008, ccfg.body_radius + 0.016, ccfg.off_col_cands != 0u);
         if (rq <= base_pad) {
             let cell = vec3<i32>(floor(xr * inv_c));
             let h = hash_col_cell(cell.x, cell.y, cell.z);
