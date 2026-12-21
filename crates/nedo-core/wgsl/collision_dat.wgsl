@@ -255,8 +255,13 @@ fn ramp_factor(time_s: f32, start: f32, dur: f32) -> f32 {
 fn psi_unilateral(xi: f32) -> vec2<f32> {
     let eps = 2.5e-4;
     if (xi <= 0.0) { return vec2<f32>(0.0, 0.0); }
-    if (xi < eps) { return vec2<f32>((xi * xi) / (2.0 * eps), xi / eps); }
-    return vec2<f32>(xi - 0.5 * eps, 1.0);
+    // First and second derivatives of the C2 unilateral spring energy.
+    // The linear branch must meet the smoothed force at 2 eps / 3.
+    if (xi < eps) {
+        let t = xi / eps;
+        return vec2<f32>(xi * t * (1.0 - t / 3.0), t * (2.0 - t));
+    }
+    return vec2<f32>(xi - eps / 3.0, 1.0);
 }
 
 fn layer_of_vert(v: u32) -> i32 {
