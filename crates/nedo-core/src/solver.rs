@@ -329,7 +329,7 @@ struct PhysConfigGpu {
     initial_log_scale: f32,
     use_neural_dir: u32,
     off_color_verts: u32,
-    _pad2: u32,
+    implicit_drag: f32,
     off_vt_off: u32,
     off_vt_items: u32,
     off_vh_off: u32,
@@ -551,6 +551,7 @@ pub struct StepStats {
     pub residual_rms: f64,
     pub residual_max: f64,
     pub velocity_max: f64,
+    pub kinetic_energy_j: f64,
     pub nonfinite: u32,
     pub vt_pairs: u32,
     pub ee_pairs: u32,
@@ -1390,7 +1391,7 @@ impl NedoSolver {
             initial_log_scale: init_ls,
             use_neural_dir: u32::from(cfg.use_neural_direction && cfg.reflection_equivariance),
             off_color_verts,
-            _pad2: 0,
+            implicit_drag: cfg.implicit_drag.max(0.0) as f32,
             off_vt_off,
             off_vt_items,
             off_vh_off,
@@ -2702,7 +2703,13 @@ impl NedoSolver {
                     pass.dispatch_workgroups(sx, sy, 1);
                 }
 
-                if has_contact && (self.cfg.dt > 0.0018 || self.step_count.is_multiple_of(2)) {
+                // During static relaxation a seam can cross a narrow contact
+                // patch within one correction. Rebuild against this step's
+                // reference positions, even at small h, as in step_chunks.
+                if has_contact && (self.cfg.implicit_drag > 0.0
+                    || self.cfg.dt > 0.0018
+                    || self.step_count.is_multiple_of(2))
+                {
                     self.record_detect(&mut pass);
                 }
 
@@ -3528,6 +3535,7 @@ impl NedoSolver {
         let mut ss = 0.0f64;
         let mut rmax = 0.0f64;
         let mut vmax = 0.0f64;
+        let mut kinetic_energy_j = 0.0;
         let mut n_free = 0usize;
         let mut nonfinite = 0u32;
         for i in 0..n {
@@ -3544,6 +3552,7 @@ impl NedoSolver {
                 rmax = rmax.max(gn);
                 let vn = ((v[0] as f64).powi(2) + (v[1] as f64).powi(2) + (v[2] as f64).powi(2)).sqrt();
                 vmax = vmax.max(vn);
+                kinetic_energy_j += 0.5 * vn * vn / f64::from(p[3]);
                 n_free += 1;
             }
         }
@@ -3563,6 +3572,7 @@ impl NedoSolver {
             residual_rms: if n_free > 0 { (ss / n_free as f64).sqrt() } else { 0.0 },
             residual_max: rmax,
             velocity_max: vmax,
+            kinetic_energy_j,
             nonfinite,
             vt_pairs,
             ee_pairs,

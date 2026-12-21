@@ -32,7 +32,7 @@ struct PhysConfig {
     initial_log_scale: f32,
     use_neural_dir: u32,
     off_color_verts: u32,
-    _pad2: u32,
+    implicit_drag: f32,
     off_vt_off: u32,
     off_vt_items: u32,
     off_vh_off: u32,
@@ -457,6 +457,12 @@ fn eval_vertex_elements(i: u32) {
     let yi = state_buf[3u * n + i].xyz;
     var grad = mh * (xi.xyz - yi);
     var h_diag = vec3<f32>(mh);
+    if (pcfg.implicit_drag > 0.0) {
+        // Backward Euler: D v = D (x - x_t) / h. No restoring force at rest.
+        let drag_h = pcfg.implicit_drag * smoothstep(0.0, 0.20, pcfg.time_s) * pcfg.inv_h;
+        grad += drag_h * (xi.xyz - state_buf[i].xyz);
+        h_diag += vec3<f32>(drag_h);
+    }
     var h_off = vec3<f32>(0.0);
 
     // Cloth membrane triangles

@@ -250,6 +250,10 @@ pub struct SimConfig {
     pub gravity: [f64; 3],
     /// Exponential velocity damping rate `exp(-damping_rate * dt)`.
     pub damping_rate: f64,
+    /// Optional nodal dashpot (N s/m) for static relaxation. Applied
+    /// implicitly to the current displacement, ramped in over 0.2 seconds
+    /// independently of predictor drag.
+    pub implicit_drag: f64,
     pub self_contact: bool,
     pub cloth_contact_radius: f64,
     pub cloth_contact_stiffness: f64,
@@ -296,6 +300,7 @@ impl Default for SimConfig {
             iterations: 10,
             gravity: [0.0, -9.80665, 0.0],
             damping_rate: 0.0,
+            implicit_drag: 0.0,
             self_contact: true,
             cloth_contact_radius: 0.002,
             cloth_contact_stiffness: 1.0e3,
