@@ -2638,6 +2638,21 @@ impl NedoSolver {
         if steps == 0 {
             return;
         }
+        // A small but tightly folded mesh can have both the full edge/edge
+        // broad phase and a BVH body. Vertex count alone underestimates this
+        // work. Rebuild contacts every substep and apply DAT every sweep,
+        // as in the resumable solver. Keep detection and each colour sweep
+        // group in separate submissions instead of batching up to 100 sweeps.
+        if self.max_ee_pairs != 0 && self.ccfg_gpu.off_col_cands != 0 {
+            let chunks = self.step_chunks(1);
+            for _ in 0..steps {
+                self.begin_resumable_step_time();
+                for chunk in &chunks {
+                    self.encode_ops(&chunk.ops);
+                }
+            }
+            return;
+        }
         // Cap work per Vulkan command buffer to avoid amdgpu 2s CS lockup timeout
         // on heavy 20-iter / 150K-vert workloads.
         let iters_per_step = self.cfg.iterations.max(1);

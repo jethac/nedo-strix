@@ -1686,3 +1686,44 @@ fn live_material_update_changes_extension() {
         "LiveMaterialUpdate did not soften cloth: y_stiff={y_stiff:.4}, y_soft={y_soft:.4}"
     );
 }
+
+
+#[test]
+fn coiled_band_on_dense_collider_matches_resumable_contact_schedule() {
+    let gpu = NedoGpu::new_headless().expect("GPU adapter");
+    // Two close turns, edge/edge contact and a body large enough to require
+    // BVH candidates, as in the cravat export. Compare the complete batch with
+    // individually submitted sweeps so missed intermediate DAT passes show up.
+    let mut p = build_grid(129, 17, 1.36, 0.08, 0.04, 0.0);
+    for (point, uv) in p.positions.iter_mut().zip(&p.uv) {
+        let theta = uv[0] / 1.36 * 2.0 * std::f64::consts::TAU;
+        let radius = 0.104 + 0.006 * uv[0];
+        *point = [radius * theta.cos(), point[1], radius * theta.sin()];
+    }
+    p.colliders.push(build_sphere(0.1, 108, 220));
+    let cfg = SimConfig {
+        dt: 1.0 / 1200.0,
+        iterations: 12,
+        self_contact: true,
+        enable_ee_self_contact: true,
+        enable_dat: true,
+        colored_gauss_seidel: true,
+        ..Default::default()
+    };
+    let mut solver = NedoSolver::new(gpu.clone(), &p, cfg.clone()).unwrap();
+    solver.step_many(8);
+    let positions = solver.read_positions().unwrap();
+    assert_eq!(solver.read_stats().unwrap().nonfinite, 0);
+    let mut reference = NedoSolver::new(gpu, &p, cfg).unwrap();
+    for _ in 0..8 {
+        reference.begin_resumable_step_time();
+        for chunk in reference.step_chunks(1) {
+            reference.encode_ops(&chunk.ops);
+        }
+    }
+    for (a, b) in positions.iter().zip(reference.read_positions().unwrap()) {
+        for k in 0..3 {
+            assert!((a[k] - b[k]).abs() < 1e-5, "{a:?} vs {b:?}");
+        }
+    }
+}
