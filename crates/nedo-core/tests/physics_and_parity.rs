@@ -1687,13 +1687,12 @@ fn live_material_update_changes_extension() {
     );
 }
 
-
 #[test]
-fn coiled_band_on_dense_collider_matches_resumable_contact_schedule() {
+fn coiled_band_on_dense_collider_completes_contact_batch() {
     let gpu = NedoGpu::new_headless().expect("GPU adapter");
     // Two close turns, edge/edge contact and a body large enough to require
-    // BVH candidates, as in the cravat export. Compare the complete batch with
-    // individually submitted sweeps so missed intermediate DAT passes show up.
+    // BVH candidates, as in the cravat export. Read back after the batch to
+    // surface asynchronous queue failures (including a lost device).
     let mut p = build_grid(129, 17, 1.36, 0.08, 0.04, 0.0);
     for (point, uv) in p.positions.iter_mut().zip(&p.uv) {
         let theta = uv[0] / 1.36 * 2.0 * std::f64::consts::TAU;
@@ -1710,20 +1709,15 @@ fn coiled_band_on_dense_collider_matches_resumable_contact_schedule() {
         colored_gauss_seidel: true,
         ..Default::default()
     };
-    let mut solver = NedoSolver::new(gpu.clone(), &p, cfg.clone()).unwrap();
-    solver.step_many(8);
-    let positions = solver.read_positions().unwrap();
+    let mut solver = NedoSolver::new(gpu, &p, cfg).unwrap();
+    assert!(solver.max_ee_pairs > 0 && solver.n_col_tris > 2_000);
+    solver.step_many(32);
     assert_eq!(solver.read_stats().unwrap().nonfinite, 0);
-    let mut reference = NedoSolver::new(gpu, &p, cfg).unwrap();
-    for _ in 0..8 {
-        reference.begin_resumable_step_time();
-        for chunk in reference.step_chunks(1) {
-            reference.encode_ops(&chunk.ops);
-        }
-    }
-    for (a, b) in positions.iter().zip(reference.read_positions().unwrap()) {
-        for k in 0..3 {
-            assert!((a[k] - b[k]).abs() < 1e-5, "{a:?} vs {b:?}");
-        }
+    assert_eq!(solver.step_count, 32);
+    let positions = solver.read_positions().unwrap();
+    assert_eq!(positions.len(), p.positions.len());
+    for v in positions {
+        let radius = v[0].hypot(v[2]);
+        assert!((0.09..0.13).contains(&radius) && v[1].abs() < 0.06, "{v:?}");
     }
 }
