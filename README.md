@@ -11,6 +11,7 @@ Standalone **Apache-2.0** Rust + Vulkan/`wgpu` implementation of **Neural Deform
     - Embedded `225 KiB` WMMA/F16-aligned weights (`checkpoints/2026-12-05.pt`, Apache-2.0) stay 100% resident in L2/MALL cache.
   - **Tier 1 (`ComputeTier::F16Subgroup`, `NEDO_FORCE_F16=1`):** Packed `vec4<f16>` FMA (`v_pk_fma_f16`) + `B = 32` tiles + `subgroupAdd`/`subgroupMax`.
   - **Tier 2 (`ComputeTier::PortableF32`, `NEDO_FORCE_F32=1`):** Portable WebGPU-baseline `f32` fallback.
+  - **Self-tested selection:** a tier is used only if the adapter advertises what its kernels need *and* it passes the 3-step parity check at start-up; otherwise selection falls back to the next tier (`nedo-cli info` lists rejected tiers). `NEDO_FORCE_F16=1` / `NEDO_FORCE_F32=1` pin a tier without the check, and `NEDO_SKIP_SELFTEST=1` trusts the advertised capabilities.
   - Hardware `TIMESTAMP_QUERY` GPU stage profiler (`nedo-cli profile`) and TDR-safe chunked command submissions.
 - **Full Standalone Physics & Collision (zero proprietary dependencies):**
   - Cloth elasticity: isotropic StVK and **exact orthotropic `C2D` plane-stress + Choi–Ko post-buckling + Rayleigh damping** + per-triangle normal **pressure loads**.
