@@ -5,10 +5,14 @@
 
 pub mod gpu;
 pub mod mesh;
+pub mod parity;
 pub mod solver;
 pub mod weights;
 
-pub use gpu::{ComputeTier, NedoError, NedoGpu};
+pub use gpu::{
+    ComputeTier, DeviceCaps, NedoError, NedoGpu, TierOptions, TierOverride, TierRejection,
+    candidate_tiers, select_tier,
+};
 pub use mesh::{
     ClothMaterial, ColliderMesh, CompliantAttachment, CordSegment, CreaseRule, InitMode, Problem,
     RestAngle, RodBend, SeamSample, SimConfig, SlidingCord, Spring, SpringResponse, TetMaterial,
